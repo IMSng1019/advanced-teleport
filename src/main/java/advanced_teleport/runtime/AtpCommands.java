@@ -43,8 +43,9 @@ public final class AtpCommands {
                     service(source).request(source,List.of(player),new Point(world.getRegistryKey().getValue().toString(),target.x,target.y,target.z));return 1;
                 })))));
         var city=literal("city").requires(s->s.hasPermissionLevel(2));
-        city.then(literal("begin").then(argument("id",StringArgumentType.word()).executes(c->checked(()->{
-            var player=c.getSource().getPlayerOrThrow();String id=StringArgumentType.getString(c,"id");
+        city.then(literal("begin").then(argument("id",StringArgumentType.greedyString()).executes(c->checked(()->{
+            var player=c.getSource().getPlayerOrThrow();String id=StringArgumentType.getString(c,"id").strip();
+            if(id.isBlank()||id.length()>256)throw new IllegalArgumentException("城市 ID 必须为 1–256 个字符");
             if(id.startsWith("auto:"))throw new IllegalArgumentException("auto: 为保留前缀");
             DRAFTS.put(player.getUuid(),new Draft(id,AtpServer.point(player).dimension(),new ArrayList<>()));return feedback(c.getSource(),"已开始城市 "+id+"；在各顶点使用 /atp city vertex，然后 save。");
         }))));
@@ -59,8 +60,8 @@ public final class AtpCommands {
             AdvancedTeleportApi.registerCity(c.getSource().getServer(),new City(draft.id(),draft.dimension(),draft.vertices(),true));DRAFTS.remove(player.getUuid());return feedback(c.getSource(),"城市已保存并自动闭合。");
         })));
         city.then(literal("cancel").executes(c->checked(()->{DRAFTS.remove(c.getSource().getPlayerOrThrow().getUuid());return feedback(c.getSource(),"已取消。");})));
-        city.then(literal("remove").then(argument("id",StringArgumentType.word()).executes(c->checked(()->{
-            boolean removed=AdvancedTeleportApi.unregister(c.getSource().getServer(),"city",StringArgumentType.getString(c,"id"));return feedback(c.getSource(),removed?"城市已删除。":"找不到该城市。");
+        city.then(literal("remove").then(argument("id",StringArgumentType.greedyString()).executes(c->checked(()->{
+            boolean removed=AdvancedTeleportApi.unregister(c.getSource().getServer(),"city",StringArgumentType.getString(c,"id").strip());return feedback(c.getSource(),removed?"城市已删除。":"找不到该城市。");
         }))));
         city.then(literal("list").executes(c->checked(()->feedback(c.getSource(),String.join(", ",service(c.getSource()).snapshot().cities().stream().map(City::id).toList())))));
         root.then(city);dispatcher.register(root);

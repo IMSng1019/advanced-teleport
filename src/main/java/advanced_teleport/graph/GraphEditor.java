@@ -1,6 +1,8 @@
 package advanced_teleport.graph;
 
 import advanced_teleport.graph.GraphData.*;
+import advanced_teleport.api.RegistrationBatch;
+import advanced_teleport.api.StationStatus;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -9,16 +11,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /** Authoritative mutation boundary. Automatic observations can never overwrite protected API data. */
 public final class GraphEditor {
     private Snapshot current;
-    private final GraphSettings settings;
+    private static final Pattern DIMENSION = Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
+    private final Consumer<Snapshot> beforeCommit;
+    private final BiConsumer<Snapshot, Snapshot> afterCommit;
+    private boolean committing;
 
     public GraphEditor(Snapshot initial, GraphSettings settings) {
+        this(initial, settings, ignored -> {}, (before, after) -> {});
+    }
+
+    public GraphEditor(Snapshot initial, GraphSettings settings, Consumer<Snapshot> beforeCommit,
+                       BiConsumer<Snapshot, Snapshot> afterCommit) {
         this.current = Objects.requireNonNull(initial, "initial snapshot");
-        this.settings = Objects.requireNonNull(settings, "graph settings");
+        Objects.requireNonNull(settings, "graph settings");
+        this.beforeCommit = Objects.requireNonNull(beforeCommit);
+        this.afterCommit = Objects.requireNonNull(afterCommit);
     }
 
     public synchronized Snapshot snapshot() { return current; }
@@ -49,30 +64,83 @@ public final class GraphEditor {
     }
 
     public synchronized void registerCity(City city) {
-        apiId(city.id());
-        City protectedCity = new City(city.id(), city.dimension(), city.vertices(), true);
-        commit(upsert(current.cities(), protectedCity, City::id), current.roads(), current.stations(), current.portals());
+        registerBatch(new RegistrationBatch(List.of(city), List.of(), List.of(), List.of()));
     }
 
     public synchronized void registerRoad(Road road) {
-        apiId(road.id());
-        Road protectedRoad = new Road(road.id(), road.dimension(), road.points(), road.kind(), true);
-        commit(current.cities(), upsert(current.roads(), protectedRoad, Road::id), current.stations(), current.portals());
+        registerBatch(new RegistrationBatch(List.of(), List.of(road), List.of(), List.of()));
     }
 
     public synchronized void registerStation(Station station) {
-        apiId(station.id());
-        Station protectedStation = new Station(station.id(), station.roadId(), station.position(), true);
-        if (!new GraphEngine(current, settings).isStationOnRoad(protectedStation)) {
-            throw new IllegalArgumentException("Station must lie on its registered road (within 0.1 block)");
-        }
-        commit(current.cities(), current.roads(), upsert(current.stations(), protectedStation, Station::id), current.portals());
+        registerBatch(new RegistrationBatch(List.of(), List.of(), List.of(station), List.of()));
     }
 
     public synchronized void registerPortal(PortalLink portal) {
-        apiId(portal.id());
-        PortalLink protectedPortal = new PortalLink(portal.id(), portal.first(), portal.second(), true, portal.firstExtent(), portal.secondExtent());
-        commit(current.cities(), current.roads(), current.stations(), upsert(current.portals(), protectedPortal, PortalLink::id));
+        registerBatch(new RegistrationBatch(List.of(), List.of(), List.of(), List.of(portal)));
+    }
+
+    public synchronized void rebindStation(String id, String roadId, Point point) {
+        if (current.stations().stream().noneMatch(s -> s.id().equals(id)))
+            throw new IllegalArgumentException("Unknown station: " + id);
+        registerStation(new Station(id, roadId, point, true));
+    }
+
+    /** Validate new submissions only. Legacy geometry can still load and be removed or repaired. */
+    public synchronized boolean registerBatch(RegistrationBatch batch) {
+        var cities = merge(current.cities(), batch.cities(), City::id, city -> {
+            dimension(city.dimension());
+            return city.protectedEntry() ? city : new City(city.id(), city.dimension(), city.vertices(), true);
+        });
+        var roads = merge(current.roads(), batch.roads(), Road::id, road -> {
+            dimension(road.dimension());
+            List<Point> points = road.points();
+            if (Geometry.distanceSquared(points.get(0), points.get(points.size() - 1)) <= 1e-18)
+                throw new IllegalArgumentException("Road must have distinct endpoints: " + road.id());
+            for (int i = 1; i < points.size(); i++) {
+                if (Geometry.distanceSquared(points.get(i - 1), points.get(i)) <= 1e-18)
+                    throw new IllegalArgumentException("Zero-length road segment: " + road.id());
+            }
+            return road.protectedEntry() ? road : new Road(road.id(), road.dimension(), points, road.kind(), true);
+        });
+        var portals = merge(current.portals(), batch.portals(), PortalLink::id, portal -> {
+            dimension(portal.first().dimension());
+            dimension(portal.second().dimension());
+            return new PortalLink(portal.id(), portal.first(), portal.second(), true, portal.firstExtent(), portal.secondExtent());
+        });
+        // One lookup table per batch. A single registration only needs the referenced polyline.
+        Map<String, Road> index = new LinkedHashMap<>();
+        if (batch.stations().size() > 1) roads.forEach(road -> index.put(road.id(), road));
+        var stations = merge(current.stations(), batch.stations(), Station::id, station -> {
+            dimension(station.position().dimension());
+            Road road = batch.stations().size() > 1 ? index.get(station.roadId())
+                    : roads.stream().filter(r -> r.id().equals(station.roadId())).findFirst().orElse(null);
+            if (StationStatus.of(station, road) != StationStatus.ACTIVE)
+                throw new IllegalArgumentException("Station must lie on its registered road (within 0.1 block): " + station.id());
+            return new Station(station.id(), station.roadId(), station.position(), true);
+        });
+        return commit(cities, roads, stations, portals);
+    }
+
+    private static <T> List<T> merge(List<T> previous, List<T> submitted, Function<T, String> id, Function<T, T> protect) {
+        if (submitted.isEmpty()) return previous;
+        Map<String, T> updates = new LinkedHashMap<>();
+        for (T entry : submitted) {
+            String key = id.apply(entry);
+            apiId(key);
+            if (updates.putIfAbsent(key, protect.apply(entry)) != null)
+                throw new IllegalArgumentException("Duplicate graph ID in batch: " + key);
+        }
+        List<T> merged = new ArrayList<>(previous.size() + submitted.size());
+        for (T entry : previous) {
+            T replacement = updates.remove(id.apply(entry));
+            merged.add(replacement == null ? entry : replacement);
+        }
+        merged.addAll(updates.values());
+        return merged;
+    }
+
+    private static void dimension(String id) {
+        if (!DIMENSION.matcher(id).matches()) throw new IllegalArgumentException("Invalid dimension ID: " + id);
     }
 
     /** Records a paired portal observed during actual travel, without granting API protection. */
@@ -108,8 +176,18 @@ public final class GraphEditor {
     private boolean commit(List<City> cities, List<Road> roads, List<Station> stations, List<PortalLink> portals) {
         if (current.cities().equals(cities) && current.roads().equals(roads)
                 && current.stations().equals(stations) && current.portals().equals(portals)) return false;
-        current = new Snapshot(Math.addExact(current.revision(), 1), cities, roads, stations, portals);
-        return true;
+        if (committing) throw new IllegalStateException("Do not mutate the graph inside a graph listener");
+        Snapshot previous = current;
+        Snapshot next = new Snapshot(Math.addExact(previous.revision(), 1), cities, roads, stations, portals);
+        committing = true;
+        try {
+            beforeCommit.accept(next);
+            current = next;
+            afterCommit.accept(previous, next);
+            return true;
+        } finally {
+            committing = false;
+        }
     }
 
     private static List<Station> keepStations(List<Station> stations, List<Road> roads) {

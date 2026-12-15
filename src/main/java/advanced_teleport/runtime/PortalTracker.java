@@ -199,7 +199,13 @@ public final class PortalTracker {
         Snapshot graph=editor.snapshot();
         long count=(long)graph.cities().size()+graph.roads().size()+graph.stations().size()+graph.portals().size();
         if(count>=config.get().maxGraphEntries&&graph.portals().stream().noneMatch(old->old.id().equals(link.id())))return false;
-        return editor.putAutoPortal(link);
+        try {
+            return editor.putAutoPortal(link);
+        } catch (advanced_teleport.network.SyncCapacity.Exceeded limit) {
+            editor.removeAutoPortal(link.id());
+            advanced_teleport.modid.Advanced_teleport.LOGGER.warn("Cannot add detected portal: {}",limit.getMessage());
+            return false;
+        }
     }
 
     private static String pairId(Surface first,Surface second) {

@@ -57,7 +57,7 @@ public final class DataPaths {
         return result;
     }
 
-    private static String safe(String input) {
+    static String safe(String input) {
         StringBuilder result = new StringBuilder();
         input.codePoints().limit(48).forEach(codepoint -> {
             if (Character.isLetterOrDigit(codepoint) || codepoint == '-' || codepoint == '_') {

@@ -1,6 +1,7 @@
 package advanced_teleport.detection;
 
 import net.minecraft.block.AbstractRailBlock;
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.PoweredRailBlock;
@@ -28,7 +29,10 @@ public final class MinecraftBlockSource implements BlockSource {
         }
         if(state.isOf(Blocks.NETHER_PORTAL) || state.isOf(Blocks.END_PORTAL))
             return new BlockSample(Kind.PORTAL,Shape.NONE,false);
-        return state.isSolidBlock(world,pos)?BlockSample.SOLID:BlockSample.AIR;
+        if(state.isAir()) return BlockSample.AIR;
+        var collision=state.getCollisionShape(world,pos);
+        if(collision.isEmpty()) return BlockSample.AIR;
+        return Block.isShapeFullCube(collision)?BlockSample.SOLID:BlockSample.PARTIAL;
     }
 
     /** Includes guardrail and headroom edits, not only placement of the floor itself. */

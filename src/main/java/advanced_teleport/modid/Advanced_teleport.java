@@ -4,6 +4,7 @@ import net.fabricmc.api.ModInitializer;
 import advanced_teleport.runtime.AtpServer;
 import advanced_teleport.runtime.AtpCommands;
 import advanced_teleport.network.Protocol;
+import advanced_teleport.network.StationProtocol;
 import advanced_teleport.storage.DataPaths;
 import advanced_teleport.api.AdvancedTeleportApi;
 import net.fabricmc.loader.api.FabricLoader;
@@ -51,6 +52,7 @@ public class Advanced_teleport implements ModInitializer {
 		ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->{var service=AtpServer.get(server);if(service!=null)service.sync(handler.player);});
 		ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->{var service=AtpServer.get(server);if(service!=null)service.disconnected(handler.player);});
 		CommandRegistrationCallback.EVENT.register((dispatcher,registry,environment)->AtpCommands.register(dispatcher));
+		StationProtocol.registerServer();
 		ServerPlayNetworking.registerGlobalReceiver(Protocol.ROAD_CHANGE,(server,player,handler,buf,response)->{
 			try {
 				var proposal=Protocol.readRoadProposal(buf);
@@ -63,8 +65,16 @@ public class Advanced_teleport implements ModInitializer {
 			try{
 				var proposal=Protocol.readStationProposal(buf);
 				server.execute(()->{
-					try{AdvancedTeleportApi.acceptStationProposal(player,proposal.provider(),proposal.station());AtpServer.message(player,"站点已通过服务端校验并注册。");}
-					catch(RuntimeException rejected){AtpServer.message(player,"站点注册失败："+rejected.getMessage());}
+					var service=AtpServer.get(server);
+					if(service==null || player.networkHandler!=handler)return;
+					try {
+						var result=AdvancedTeleportApi.submitStationProposal(player,0,service.snapshot().revision(),
+								proposal.provider(),proposal.station(),null);
+						AtpServer.message(player,result.reason());
+					} catch(RuntimeException failure) {
+						LOGGER.warn("ATP station provider {} failed",proposal.provider(),failure);
+						AtpServer.message(player,"站点注册失败，请联系管理员。");
+					}
 				});
 			}catch(RuntimeException malformed){LOGGER.debug("Rejected malformed ATP station proposal from {}",player.getUuid());}
 		});

@@ -1,6 +1,7 @@
 package advanced_teleport.config;
 
 import advanced_teleport.graph.GraphSettings;
+import advanced_teleport.detection.DetectorSettings;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
@@ -47,8 +48,9 @@ public final class AtpConfig {
         distance("roadAccessDistance", roadAccessDistance);
         distance("stationAccessDistance", stationAccessDistance);
         range("railStraightGap", railStraightGap, 0, 8);
-        range("railCornerMinGap", railCornerMinGap, 0, 8);
-        range("railCornerMaxGap", railCornerMaxGap, railCornerMinGap, 8);
+        range("railCornerMinGap", railCornerMinGap, 0, DetectorSettings.MAX_CORNER_GAP);
+        range("railCornerMaxGap", railCornerMaxGap, railCornerMinGap, DetectorSettings.MAX_CORNER_GAP);
+        DetectorSettings.checkCornerRange(railStraightGap,railCornerMinGap,railCornerMaxGap);
         range("iceMinWidth", iceMinWidth, 1, 9);
         range("iceMaxWidth", iceMaxWidth, iceMinWidth, 9);
         range("maxPendingChangesPerTick", maxPendingChangesPerTick, 1, 256);

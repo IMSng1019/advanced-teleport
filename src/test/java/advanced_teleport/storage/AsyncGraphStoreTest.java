@@ -1,5 +1,6 @@
 package advanced_teleport.storage;
 
+import advanced_teleport.detection.DetectorSettings;
 import advanced_teleport.graph.GraphData.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -11,6 +12,67 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class AsyncGraphStoreTest {
     @TempDir Path temporary;
+
+    private Snapshot example() {
+        String dimension = "minecraft:overworld";
+        Point start = new Point(dimension, 0.5, 64, 1.5);
+        List<Point> points = List.of(start, new Point(dimension, 1.5, 64, 1.5));
+        Road ice = new Road("auto:ice:minecraft:overworld:0:63:0:x", dimension, points, RoadKind.ICE, false);
+        Road api = new Road("mod:line", dimension, points, RoadKind.API, true);
+        Station station = new Station("mod:station", ice.id(), start, true);
+        return new Snapshot(1, List.of(), List.of(ice, api), List.of(station), List.of());
+    }
+
+    @Test void coldStartRechecksRulesAndKeepsProtectedOrphans() throws Exception {
+        Path database = temporary.resolve("rules.sqlite");
+        var old = DetectorSettings.defaults();
+        var changed = new DetectorSettings(1, 2, 3, 5, 5);
+        Snapshot snapshot = example();
+        try (var store = new AsyncGraphStore(database, old)) {
+            store.submit(snapshot, old);
+        }
+        try (var store = new AsyncGraphStore(database, old)) {
+            assertEquals(snapshot, store.initial());
+        }
+        try (var store = new AsyncGraphStore(database, changed)) {
+            Snapshot fresh = store.initial();
+            assertEquals(snapshot.revision() + 1, fresh.revision());
+            assertEquals(List.of(snapshot.roads().get(1)), fresh.roads());
+            assertEquals(snapshot.stations(), fresh.stations());
+            store.submit(fresh, changed);
+        }
+        try (var store = new AsyncGraphStore(database, changed)) {
+            assertEquals(snapshot.revision() + 1, store.initial().revision());
+        }
+    }
+
+    @Test void unsignedLegacyRoadsRequireRevalidationBeforeUse() throws Exception {
+        Path database = temporary.resolve("old.sqlite");
+        try (var store = new GraphStore(database)) { store.save(example()); }
+        try (var store = new AsyncGraphStore(database, DetectorSettings.defaults())) {
+            assertEquals(List.of(example().roads().get(1)), store.initial().roads());
+            assertEquals(example().stations(), store.initial().stations());
+        }
+    }
+
+    @Test void pendingEditsRemoveOnlyAffectedAutomaticSegmentsOnStop() throws Exception {
+        Path database = temporary.resolve("pending.sqlite");
+        Snapshot graph = example();
+        var settings = DetectorSettings.defaults();
+        var pending = new RoadRecovery(settings);
+        pending.mark("minecraft:the_nether", 0, 63, 0);
+        pending.mark("minecraft:overworld", 300, 63, 0);
+        assertSame(graph, pending.invalidate(graph));
+        pending.mark("minecraft:overworld", 0, 64, -1);
+        try (var store = new AsyncGraphStore(database, settings)) {
+            store.submit(graph, settings);
+            store.submit(pending.invalidate(graph), settings);
+        }
+        try (var store = new AsyncGraphStore(database, settings)) {
+            assertEquals(List.of(graph.roads().get(1)), store.initial().roads());
+            assertEquals(graph.stations(), store.initial().stations());
+        }
+    }
     @Test void closeFlushesNewestSubmittedGraphAndPreservesItOnReopen()throws Exception {
         Path database=temporary.resolve("async.sqlite");Snapshot newest=Snapshot.empty();
         try(AsyncGraphStore store=new AsyncGraphStore(database)) {

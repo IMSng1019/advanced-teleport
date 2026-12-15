@@ -56,4 +56,22 @@ class AtpConfigTest {
         assertEquals("strict", restored.mode);
         assertEquals(4.5, restored.stationAccessDistance);
     }
+
+    @Test void cornerRangeMustAllowSomeContinuousTransitionToStraightTrack() {
+        AtpConfig config = new AtpConfig();
+        config.railCornerMaxGap = 2;
+        assertDoesNotThrow(config::validate);
+        config.railStraightGap = 2;
+        var failure = assertThrows(IllegalArgumentException.class, config::validate);
+        assertTrue(failure.getMessage().contains("railStraightGap"));
+        config.railCornerMaxGap = 4;
+        assertDoesNotThrow(config::validate);
+        config.railCornerMinGap = config.railCornerMaxGap = 8;
+        assertThrows(IllegalArgumentException.class, config::validate);
+        for(int straight=0;straight<=8;straight++) {
+            config.railStraightGap=straight;
+            config.railCornerMinGap=config.railCornerMaxGap=2*straight+1;
+            assertDoesNotThrow(config::validate);
+        }
+    }
 }

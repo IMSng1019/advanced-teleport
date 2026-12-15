@@ -4,7 +4,6 @@ import advanced_teleport.api.AdvancedTeleportApi;
 import advanced_teleport.graph.GraphData.*;
 import advanced_teleport.modid.Advanced_teleport;
 import advanced_teleport.runtime.AtpServer;
-import advanced_teleport.storage.DataPaths;
 import advanced_teleport.storage.GraphStore;
 import com.mojang.authlib.GameProfile;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
@@ -334,9 +333,14 @@ public final class AdvancedTeleportGameTests implements FabricGameTest {
     }
 
     private static Path database(MinecraftServer server) {
-        String address=java.util.Objects.toString(server.getServerIp(),"");
-        String endpoint=server.isDedicated()?(address.isBlank()?"0.0.0.0":address)+":"+server.getServerPort():"singleplayer";
-        return DataPaths.worldDirectory(Advanced_teleport.DATA_ROOT,endpoint,AtpServer.get(server).worldName()).resolve("graph.sqlite");
+        var service = AtpServer.get(server);
+        String id = UUID.fromString(service.worldName()).toString();
+        Path database = service.databasePath();
+        if (!database.getParent().getParent().equals(Advanced_teleport.DATA_ROOT)
+                || !database.getParent().getFileName().toString().endsWith("-" + id)) {
+            throw new AssertionError("Unexpected ATP world directory " + database);
+        }
+        return database;
     }
 
     private static void cleanup(MinecraftServer server,String prefix) {

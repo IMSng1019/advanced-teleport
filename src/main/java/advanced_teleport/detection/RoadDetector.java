@@ -18,7 +18,7 @@ import java.util.function.Supplier;
 
 /** A bounded, pure detector. UNLOADED samples must never be interpreted as air. */
 public final class RoadDetector {
-    public enum Kind { AIR, SOLID, BLUE_ICE, POWERED_RAIL, RAIL, OTHER_RAIL, PORTAL, UNLOADED }
+    public enum Kind { AIR, SOLID, BLUE_ICE, POWERED_RAIL, RAIL, OTHER_RAIL, PORTAL, UNLOADED, PARTIAL }
     public enum Shape { NONE, NORTH_SOUTH, EAST_WEST, ASCENDING_NORTH, ASCENDING_SOUTH,
         ASCENDING_EAST, ASCENDING_WEST, SOUTH_EAST, SOUTH_WEST, NORTH_EAST, NORTH_WEST }
     public record Cell(int x, int y, int z) {
@@ -27,6 +27,7 @@ public final class RoadDetector {
     public record BlockSample(Kind kind, Shape shape, boolean powered) {
         public static final BlockSample AIR = new BlockSample(Kind.AIR, Shape.NONE, false);
         public static final BlockSample SOLID = new BlockSample(Kind.SOLID, Shape.NONE, false);
+        public static final BlockSample PARTIAL = new BlockSample(Kind.PARTIAL, Shape.NONE, false);
         public static final BlockSample BLUE_ICE = new BlockSample(Kind.BLUE_ICE, Shape.NONE, false);
         public static final BlockSample UNLOADED = new BlockSample(Kind.UNLOADED, Shape.NONE, false);
     }
@@ -39,7 +40,12 @@ public final class RoadDetector {
     }
 
     public static ScanResult scan(BlockSource source, String dimension, Cell changed, DetectorSettings settings) {
-        return new Scan(source, dimension, settings).around(changed);
+        return new Scan(source, dimension, settings).around(changed,true);
+    }
+
+    /** Client proposals need positive observations only. Skip empty anchors and deletion IDs. */
+    public static List<Road> discover(BlockSource source,String dimension,Cell changed,DetectorSettings settings) {
+        return new Scan(source,dimension,settings).around(changed,false).roads();
     }
 
     /** Validates uploaded automatic segments against authoritative blocks without an area scan. */
@@ -153,7 +159,7 @@ public final class RoadDetector {
             this.settings=Objects.requireNonNull(settings);
         }
 
-        ScanResult around(Cell changed) {
+        ScanResult around(Cell changed,boolean trackDeletions) {
             int radius=settings.scanRadius();
             // Rail slopes, the ice surface and the raised guardrail are all considered.
             int vertical=settings.verticalScanRadius();
@@ -161,6 +167,11 @@ public final class RoadDetector {
                 for (int x=changed.x()-radius;x<=changed.x()+radius;x++)
                     for (int z=changed.z()-radius;z<=changed.z()+radius;z++) {
                         Cell cell=new Cell(x,y,z);
+                        if(!trackDeletions) {
+                            BlockSample anchor;
+                            try {anchor=block(cell);} catch(Unavailable ignored) {continue;}
+                            if(!usableRail(anchor) && anchor.kind()!=Kind.BLUE_ICE)continue;
+                        }
                         for (Direction direction:List.of(Direction.EAST,Direction.SOUTH)) {
                             for (int dy=-1;dy<=1;dy++) {
                                 Cell other=direction.offset(cell,1).add(0,dy,0);
@@ -227,7 +238,14 @@ public final class RoadDetector {
         private boolean ice(Cell cell) { return block(cell).kind()==Kind.BLUE_ICE; }
 
         private boolean walkableIce(Cell cell) {
-            return ice(cell) && !solid(cell.add(0,1,0)) && !solid(cell.add(0,2,0));
+            return ice(cell) && clear(cell.add(0,1,0)) && clear(cell.add(0,2,0));
+        }
+
+        private boolean clear(Cell cell) {
+            return switch(block(cell).kind()) {
+                case SOLID, BLUE_ICE, PARTIAL -> false;
+                default -> true;
+            };
         }
 
         private boolean usableRail(BlockSample sample) {
@@ -291,7 +309,7 @@ public final class RoadDetector {
             BlockSample state=block(cell);
             if(state.kind()!=Kind.RAIL || !isCorner(state.shape())) return false;
             int diagonalSign=(state.shape()==Shape.NORTH_EAST || state.shape()==Shape.SOUTH_WEST)?-1:1;
-            int maximum=settings.railCornerMaxGap()+1;
+            int maximum=settings.maxCornerOffset();
             boolean unknown=false;
             for(int dx=-maximum;dx<=maximum;dx++) for(int dz=-maximum;dz<=maximum;dz++) {
                 if(dx==0 || dz==0 || Integer.signum(dx*dz)!=diagonalSign) continue;
@@ -327,11 +345,25 @@ public final class RoadDetector {
 
         private boolean pairedApproach(Cell first,Cell second,Direction direction,Set<Cell> proof) {
             boolean alongX=direction.x!=0;
-            int separation=alongX?Math.abs(first.z()-second.z()):Math.abs(first.x()-second.x());
-            if(separation!=settings.railStraightGap()+1)return false;
+            int offset=alongX?second.z()-first.z():second.x()-first.x();
+            int spacing=settings.railStraightGap()+1;
+            if(Math.abs(Math.abs(offset)-spacing)>1)return false;
             int firstCoordinate=alongX?first.x():first.z(),secondCoordinate=alongX?second.x():second.z();
             int sign=alongX?direction.x:direction.z;
             int target=(sign>0?Math.max(firstCoordinate,secondCoordinate):Math.min(firstCoordinate,secondCoordinate))+sign;
+            if(Math.abs(offset)!=spacing) {
+                // An asymmetric bend needs one lateral step before the powered lanes line up.
+                // Trace both physical rails to the same cross-section, preserving lane order.
+                target+=sign;
+                var a=flatTransition(first,direction,Math.abs(target-firstCoordinate));
+                var b=flatTransition(second,direction,Math.abs(target-secondCoordinate));
+                if(a.isEmpty() || b.isEmpty())return false;
+                Cell left=a.get(a.size()-1),right=b.get(b.size()-1);
+                int finalOffset=alongX?right.z()-left.z():right.x()-left.x();
+                if(finalOffset!=Integer.signum(offset)*spacing)return false;
+                proof.addAll(a);proof.addAll(b);
+                return true;
+            }
             Approach a=approach(first,direction,Math.abs(target-firstCoordinate));
             Approach b=approach(second,direction,Math.abs(target-secondCoordinate));
             for(Cell left:a.paths().keySet())for(Cell right:b.paths().keySet()) {
@@ -343,6 +375,35 @@ public final class RoadDetector {
             }
             if(a.unknown()||b.unknown())throw new Unavailable();
             return false;
+        }
+
+        /** Straight, or a single S formed by two adjacent ordinary turns. No branches or reversals. */
+        private List<Cell> flatTransition(Cell start,Direction forward,int length) {
+            var path=new ArrayList<Cell>();
+            path.add(start);
+            Cell current=start;
+            boolean shifted=false;
+            for(int i=0;i<length;i++) {
+                Cell next=forward.offset(current,1);
+                BlockSample rail=block(next);
+                if(!usableRail(rail) || !connected(current,block(current),next,rail,forward))return List.of();
+                path.add(next);
+                current=next;
+                if(isCorner(rail.shape())) {
+                    if(shifted || i==length-1 || rail.kind()!=Kind.RAIL)return List.of();
+                    var turns=steps(rail.shape());
+                    Direction lateral=turns.get(0).direction()==forward.opposite()
+                            ?turns.get(1).direction():turns.get(0).direction();
+                    Cell side=lateral.offset(current,1);
+                    BlockSample turn=block(side);
+                    if(turn.kind()!=Kind.RAIL || !isCorner(turn.shape())
+                            || !connected(current,rail,side,turn,lateral))return List.of();
+                    path.add(side);
+                    current=side;
+                    shifted=true;
+                } else if(rail.shape()!=(forward.x!=0?Shape.EAST_WEST:Shape.NORTH_SOUTH))return List.of();
+            }
+            return block(current).kind()==Kind.POWERED_RAIL?path:List.of();
         }
 
         /** Follow a specific straight/sloping arm; no disconnected or alternate bend can prove a second lane. */
@@ -375,7 +436,7 @@ public final class RoadDetector {
             var queue=new ArrayDeque<Visit>();
             var visited=new HashSet<Cell>();
             queue.add(new Visit(start,0));
-            int maximum=settings.railCornerMaxGap()+1;
+            int maximum=settings.maxCornerOffset()+3;
             boolean unknown=false;
             while(!queue.isEmpty()) {
                 Visit visit=queue.removeFirst();

@@ -1,4 +1,4 @@
-# Advanced Teleport 注册 API
+# Advanced Teleport 1.1.0 注册 API
 
 ATP 提供服务端 Java API，供站点模组、城市模组和特殊道路模组注册交通数据。服务端入口是 `advanced_teleport.api.AdvancedTeleportApi`；客户端站点提交入口是 `advanced_teleport.api.AdvancedTeleportClientApi`。客户端提交需要通过接入模组安装在服务端的校验器，不能自行授予保护标记。
 
@@ -11,7 +11,7 @@ ATP 提供服务端 Java API，供站点模组、城市模组和特殊道路模�
   "depends": {
     "minecraft": "~1.20.4",
     "fabric-api": "*",
-    "advanced_teleport": ">=1.0.1"
+    "advanced_teleport": ">=1.1.0"
   }
 }
 ```
@@ -20,7 +20,7 @@ ATP 提供服务端 Java API，供站点模组、城市模组和特殊道路模�
 
 ```groovy
 dependencies {
-    modImplementation files('libs/advanced_teleport-1.0.1.jar')
+    modImplementation files('libs/advanced_teleport-1.1.0.jar')
 }
 ```
 
@@ -33,19 +33,32 @@ dependencies {
 | `registerCity(server, City)` | 注册或更新城市 |
 | `registerRoad(server, Road)` | 注册或更新道路 |
 | `registerStation(server, Station)` | 注册或更新站点，并验证道路存在及站点在线上 |
+| `registerBatch(server, RegistrationBatch)` | 按批次新增或更新城市、道路、站点和传送门。成功且有变化时返回 `true` |
+| `findRoadCandidates(server, marker, radius[, kind])` | 查询同维度道路，按三维距离和稳定 ID 排序，返回每条折线上的最近点 |
+| `registerStation(server, id, selected)` | 根据选中的 `RoadCandidate` 复算投影后登记 |
+| `stationStatus(server, id)` | 查询站点是否存在，以及道路和位置是否仍然有效 |
+| `rebindStation(server, id, selected)` 或 `rebindStation(server, id, roadId, point)` | 仅更新已登记的站点，重新核验所选道路与坐标 |
+| `onGraphChanged(listener)`、`onStationChanged(listener)` | 注册服务端监听器，返回可用 `close()` 取消的订阅 |
 | `registerPortal(server, PortalLink)` | 注册或更新显式配对的传送门 |
-| `unregister(server, type, id)` | 显式删除记录；`type` 为 `city`、`road`、`station` 或 `portal` |
+| `unregister(server, type, id)` | 显式删除。可传 `EntryType.CITY/ROAD/STATION/PORTAL`，也兼容小写字符串 |
 | `snapshot(server)` | 返回不可变的当前 `GraphData.Snapshot` |
 | `registerStationProvider(provider, validator)` | common 初始化时注册站点提交处理器；相同处理器 ID 不可重复注册 |
+| `registerStationBindingProvider(provider, validator)` | 除玩家、站点外还接收站牌坐标，适用于路旁设施 |
+| `AdvancedTeleportClientApi.snapshot()` | 返回 `Optional<Snapshot>`，本次连接同步完成前为空 |
+| `AdvancedTeleportClientApi.findRoadCandidates(marker, radius[, kind])`、`stationStatus(id)` | 客户端预览。未同步时分别返回空列表与 `UNKNOWN` |
+| `AdvancedTeleportClientApi.requestStationRegistration(provider, id, selected, callback)` | 发送带站牌坐标、投影点和图版本的请求，返回请求编号 |
+| `AdvancedTeleportClientApi.requestStationRegistration(provider, station, revision, callback)` | 已知 ID 和线上坐标时，提交站点及选择时的图版本 |
 | `AdvancedTeleportClientApi.requestStationRegistration(provider, station)` | 客户端发送站点提案；返回 `true` 仅表示已发送，不表示已获准注册 |
 
 注册是按类型和 ID 执行的 upsert。内容没有变化时不增加版本；一次有效变更只增加一次路网版本，随后由 ATP 保存并同步。调用失败会抛出异常，接入模组应向管理员给出可理解的错误信息。
 
-推荐 ID 采用 `你的模组ID:本地名称`。**`auto:` 为保留前缀**，公共注册 API 拒绝使用它。不同世界各自保存这些 ID；不要把另一个世界的快照直接复制为当前世界状态。
+推荐 ID 采用 `你的模组ID:本地名称`。**`auto:` 为保留前缀**，公共注册 API 拒绝使用它。不同世界各自保存这些 ID。同一世界所有维度共享每种记录的 ID 空间。使用方块坐标生成 ID 时，应把维度也编码进去。
+
+服务端 Java 调用者受信任，可显式覆盖同名记录或注销已有数据。ATP 不从模组调用栈推断所有权。接入方应只修改自己拥有或管理员明确授权管理的设施。客户端只能新增和重复提交完全相同的绑定。即使通过处理器校验，也不能把已有站点迁到另一条道路或坐标。迁站须由接入模组在服务端确认所有权后显式调用 `rebindStation`。
 
 ## 数据类型
 
-所有模型均为 `advanced_teleport.graph.GraphData` 内的公开 Java record：
+基础数据在 `advanced_teleport.graph.GraphData` 内。批次、候选、状态、事件、结果与类型枚举在 `advanced_teleport.api` 包中。
 
 ```java
 Point(String dimension, double x, double y, double z)
@@ -63,7 +76,7 @@ Snapshot(long revision, List<City> cities, List<Road> roads,
 
 - `dimension` 使用完整维度 ID，如 `minecraft:overworld`、`minecraft:the_nether`。坐标必须为有限数值。
 - 城市至少 3 个同维度顶点，按边界顺序给出；闭合边自动连接最后和第一个顶点，不需要重复首点。城市范围使用 X/Z，多边形顶点的 Y 不构成高度边界。
-- 道路至少 2 个同维度点，依次形成三维折线。整条注册道路作为一个路网对象参与连通，不要求自动检测对应方块。
+- 新注册道路至少 2 个同维度点，依次形成三维开放折线。相邻点、首尾点不可重合。旧存档中的退化或闭合道路仍可读取，建议接入方将环线拆成多段再提交。整条注册道路作为一个路网对象参与连通，不要求自动检测对应方块。
 - 站点以 `roadId` 指定道路，必须与该道路同维度，并在折线上或离折线不超过 0.1 格。普通站点最好放在有安全落脚空间的位置。
 - 传送门两端可以处于不同维度。每端由起点和 `Extent` 对角点表示轴对齐的平面矩形，同一端的两个点必须处于同维度，至少一个坐标轴保持相同。道路按到整个门面的最短距离与 `portalConnectionDistance` 比较。
 - 旧的四参数 `PortalLink` 构造器继续可用，两个 `Extent` 默认为相应端点，表示点状设施。已有 SQLite v1 数据迁移后也先保留这种点几何；自动发现的原版门随后会更新实际门面。
@@ -75,14 +88,60 @@ Snapshot(long revision, List<City> cities, List<Road> roads,
 
 保护标记不限制显式 API 删除。接入模组拥有自己的设施生命周期时，应在设施失效后调用 `unregister`。如果删除道路，受保护站点仍保存；道路不存在或站点不再在线上时，该站点不会参与严格模式。需要彻底撤销设施时，先删除自己的站点，再删除道路。
 
-可以给自动道路注册受保护站点：先从 `snapshot(server).roads()` 查找对应道路 ID，再用自己的站点 ID 调用 `registerStation`。自动道路通常由短线段组成，站点必须位于所引用的那一段上；道路被重新识别为不同 ID 时，接入模组应重新关联站点。
+自动道路通常由短线段组成，站点必须位于所引用的那一段上。同 ID 的道路恢复且站点重新在线上后，站点自动生效。道路 ID 改变时，ATP 保留原站点并通知接入方，避免把它静默移动到邻近的平行线路上。
+
+## 站牌在路旁时如何选路
+
+例如自动铁路的铁轨方块位于 Y=64，中心线为 Y=64.125。四格宽的蓝冰道路中心在中间两列的交界处。直接传入方块坐标可能超过 0.1 格容差。接入方应保留站牌方块位置与所有者，ATP 只持久化站点在线上的位置及道路 ID。
+
+`RoadCandidate` 包含 `roadId()`、`kind()`、`marker()`、`position()`、`distance()`、`revision()`。查询半径为有限非负数，单位为格，包含边界。省略 `RoadKind` 时返回所有类型。以下示例仅在唯一匹配时直接注册。若有多个候选，应展示路线 ID、类型、坐标及距离，等玩家选择其中一个。
+
+```java
+import advanced_teleport.api.*;
+import advanced_teleport.graph.GraphData.*;
+import net.minecraft.server.MinecraftServer;
+import java.util.List;
+
+public final class RoadsideStop {
+    public static List<RoadCandidate> find(MinecraftServer server, Point marker) {
+        return AdvancedTeleportApi.findRoadCandidates(server, marker, 4, RoadKind.RAIL);
+    }
+
+    public static boolean registerIfUnique(MinecraftServer server, String id, Point marker) {
+        var matches = find(server, marker);
+        if (matches.size() != 1) return false;
+        AdvancedTeleportApi.registerStation(server, id, matches.get(0));
+        return true;
+    }
+
+    public static AutoCloseable observe() {
+        return AdvancedTeleportApi.onStationChanged((server, change) -> {
+            if (!change.stationId().startsWith("example:")) return;
+            if (change.after() == StationStatus.MISSING_ROAD || change.after() == StationStatus.OFF_ROAD) {
+                // Queue a review in the companion mod. Do not mutate the graph in a callback.
+            }
+        });
+    }
+}
+```
+
+服务端按当前图版本和原站牌坐标重新投影。选择期间图发生变化时，重新查询并确认选路。新绑定可以用 `AdvancedTeleportApi.rebindStation(server, id, selected)`。`stationStatus` 的四种结果如下。
+
+| 状态 | 含义 |
+| --- | --- |
+| `ACTIVE` | 线上有效，可参与严格模式 |
+| `MISSING_ROAD` | 记录保留，原道路不存在 |
+| `OFF_ROAD` | 原道路还在，站点偏离折线或维度不符 |
+| `UNKNOWN` | 当前快照无对应站点 |
+
+`onGraphChanged((server, before, after) -> ...)` 在每次实际提交后触发一次，参数是两个不可变快照。`onStationChanged((server, change) -> ...)` 在新增、注销、重绑和有效性变化时触发，可用 `change.stationId()`、`before()` 和 `after()` 读取变更。有效站点从一条道路迁到另一条道路时，前后状态都可能是 `ACTIVE`。订阅适用于本进程的世界，若只跟踪一个世界，请在回调中过滤服务端实例并在停服时取消订阅。初始化时先读快照，回调不重放既有记录。回调只能读取或排队，写操作请留到之后的 tick。
 
 ## 示例：注册城市、道路与站点
 
 以下示例可放在接入模组的服务端命令处理方法中，在服务器线程调用。坐标仅用于展示，实际站点应与世界中的安全地面对应。
 
 ```java
-import advanced_teleport.api.AdvancedTeleportApi;
+import advanced_teleport.api.*;
 import advanced_teleport.graph.GraphData.*;
 import net.minecraft.server.MinecraftServer;
 import java.util.List;
@@ -95,37 +154,38 @@ public final class DemoNetwork {
     }
 
     public static void register(MinecraftServer server) {
-        AdvancedTeleportApi.registerCity(server, new City(
+        City city = new City(
             "example:west_city", OVERWORLD,
             List.of(point(0, 64, 0), point(40, 64, 0),
                     point(40, 64, 40), point(0, 64, 40)),
             true
-        ));
+        );
 
-        AdvancedTeleportApi.registerRoad(server, new Road(
+        Road road = new Road(
             "example:main_line", OVERWORLD,
             List.of(point(20, 64, 20), point(120, 64, 20)),
             RoadKind.API, true
-        ));
+        );
 
-        AdvancedTeleportApi.registerStation(server, new Station(
-            "example:west_station", "example:main_line", point(20, 64, 20), true
-        ));
-        AdvancedTeleportApi.registerStation(server, new Station(
-            "example:east_station", "example:main_line", point(120, 64, 20), true
+        Station west = new Station("example:west_station", road.id(), point(20, 64, 20), true);
+        Station east = new Station("example:east_station", road.id(), point(120, 64, 20), true);
+        AdvancedTeleportApi.registerBatch(server, new RegistrationBatch(
+            List.of(city), List.of(road), List.of(west, east), List.of()
         ));
     }
 
     public static void remove(MinecraftServer server) {
-        AdvancedTeleportApi.unregister(server, "station", "example:west_station");
-        AdvancedTeleportApi.unregister(server, "station", "example:east_station");
-        AdvancedTeleportApi.unregister(server, "road", "example:main_line");
-        AdvancedTeleportApi.unregister(server, "city", "example:west_city");
+        AdvancedTeleportApi.unregister(server, EntryType.STATION, "example:west_station");
+        AdvancedTeleportApi.unregister(server, EntryType.STATION, "example:east_station");
+        AdvancedTeleportApi.unregister(server, EntryType.ROAD, "example:main_line");
+        AdvancedTeleportApi.unregister(server, EntryType.CITY, "example:west_city");
     }
 }
 ```
 
 这个示例中，折线的一部分位于城市内，因此道路与城市连通。城市边界外的站点仍属于同一连通网络；无需把道路每个点都放进城市。
+
+批次内同一类型禁止重复 ID。ATP 用批次更新后的道路检查本次提交的站点。若任一条校验失败或图容量不足，整批不会写入，也不触发事件。有效变更只增加一次图版本，全体内容均未变时返回 `false`。调用成功表示服务端内存已更新，后台 SQLite 保存和网络同步另行完成。
 
 ## 示例：注册跨维度连接
 
@@ -184,7 +244,7 @@ public final class StationDemo implements ModInitializer {
             if (!player.hasPermissionLevel(2)
                     || !p.dimension().equals(world.getRegistryKey().getValue().toString())) return false;
             BlockPos marker = BlockPos.ofFloored(p.x(), p.y() - 1, p.z());
-            if (!world.isChunkLoaded(marker)
+            if (!world.getChunkManager().isChunkLoaded(marker.getX() >> 4, marker.getZ() >> 4)
                     || !world.getBlockState(marker).isOf(Blocks.LODESTONE)) return false;
             if (Math.abs(p.x() - (marker.getX() + 0.5)) > 1e-6
                     || Math.abs(p.y() - (marker.getY() + 1.0)) > 1e-6
@@ -236,12 +296,16 @@ public final class StationDemoClient implements ClientModInitializer {
                 "station_demo:" + player.getUuid() + "/" + marker.asLong(),
                 StationDemo.ROAD, point, false
             );
-            boolean sent = AdvancedTeleportClientApi.requestStationRegistration(
-                StationDemo.PROVIDER, station
+            var graph = AdvancedTeleportClientApi.snapshot();
+            if (graph.isEmpty()) {
+                player.sendMessage(Text.literal("请等待路网同步。"), true);
+                return ActionResult.FAIL;
+            }
+            AdvancedTeleportClientApi.requestStationRegistration(
+                StationDemo.PROVIDER, station, graph.get().revision(),
+                result -> player.sendMessage(Text.literal(
+                    "#" + result.requestId() + " " + result.reason()), true)
             );
-            player.sendMessage(Text.literal(sent
-                ? "站点请求已发送，等待服务端验证。"
-                : "服务端没有提供兼容的 ATP 站点提交通道。"), true);
             return ActionResult.SUCCESS;
         });
     }
@@ -265,16 +329,31 @@ public final class StationDemoClient implements ClientModInitializer {
     "minecraft": "~1.20.4",
     "java": ">=17",
     "fabric-api": "*",
-    "advanced_teleport": ">=1.0.1"
+    "advanced_teleport": ">=1.1.0"
   }
 }
 ```
 
-ATP 先检查处理器是否存在、站点 ID 是否属于处理器命名空间，再调用 `mayRegister(player, proposed)`；随后验证站点在线上、容量等图约束。接受后强制设为受保护记录，保存并同步给其他玩家。拒绝原因由服务端反馈。`requestStationRegistration` 的返回值仅表示发送成功，不能当作授权结果。
+路旁站牌可以改用 `registerStationBindingProvider(provider, (player, marker, station) -> ...)`。服务端处理器应按 `marker` 验证玩家距离、实际设施方块和所有权，按 `station.position()` 验证允许的绑路距离，并核验该 ID 与提交者、维度及设施相符。客户端用 `AdvancedTeleportClientApi.findRoadCandidates(marker, 4, RoadKind.RAIL)` 获取候选并让玩家选择，随后调用 `AdvancedTeleportClientApi.requestStationRegistration(provider, stationId, selected, callback)`。服务端根据站牌坐标和指定道路复算投影，投影不一致时拒绝。已知 ID 的直接提案和兼容旧包没有单独的站牌坐标，此时 `marker` 即所提交的站点位置。校验器只做检查，不在校验中改图或扣除材料。
+
+处理器 ID 全局唯一，两类处理器共用同一张表。ATP 验证命名空间、玩家当前维度、路网版本、处理器授权、同名冲突、站点几何和容量，并强制保护成功注册的记录。每名玩家每 tick 两类协议合计最多 8 次请求。客户端同时等待最多 32 个新协议请求，200 个客户端 tick 未收到回执时按超时处理。
+
+新重载返回请求编号。`callback` 在客户端线程接收 `StationResult`，可读 `requestId()`、`code()`、`reason()`、`revision()` 和 `accepted()`。本地检查失败可能在方法返回前就触发回调。请依据回执中的编号关联请求。服务端回执可能先于对应的路网同步抵达。客户端本地失败或服务端图不可用时版本为 -1。
+
+| 结果码 | 接入方处理 |
+| --- | --- |
+| `ACCEPTED`、`UNCHANGED` | 已接受。后者表示此前已登记，版本不变 |
+| `STALE_GRAPH`、`NOT_SYNCED` | 等待同步，重新确认选路 |
+| `UNKNOWN_PROVIDER`、`UNSUPPORTED` | 检查两端模组与服务端处理器 |
+| `DENIED`、`ID_CONFLICT`、`INVALID_STATION` | 核对权限、设施、ID 与位置 |
+| `LIMIT_REACHED`、`RATE_LIMITED`、`INTERNAL_ERROR` | 检查容量、提交频率或服务端日志 |
+| `DISCONNECTED`、`TIMEOUT` | 结果未定，恢复同步后先查询站点状态 |
+
+1.0.1 的两参数方法保留原有布尔返回值及聊天反馈。旧包不包含选择时的版本，只能按服务端接收时的当前道路检查。需要防止选路过期的交互，请使用 1.1.0 的回调重载。
 
 ## 连通与传送规则
 
-城市与城市不因为重叠自动合并；道路穿过多边形边界也能建立城市连接，不要求折线顶点正好落在城市内。道路间按三维线段最短距离判断，避免只比较端点而漏掉交叉处。连通关系可沿道路、城市和配对门传递。
+同维度城市有正面积重叠时双向连通，仍保留各自 ID 和边界。只共边或共点不自动连接。道路穿过多边形边界也能建立城市连接，不要求折线顶点正好落在城市内。道路间按三维线段最短距离判断，距离等于阈值仍连通。连通关系可沿道路、城市和双向配对门传递。
 
 `default` 选择起点连通范围内、目标维度中最接近目标的几何位置。`strict` 要求起点靠近一个有效站点，选择起点网络中距目标网络最近的站点；它不会直接跳到一个原本不属于起点网络的目标站点。距离相同时，比较到请求目标的最短传送门路线：同维度使用直线距离，跨门代价为 0。这不是沿铁路行驶的里程。
 

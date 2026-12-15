@@ -61,6 +61,20 @@ class RoadDetectorTest {
         assertTrue(scan(grid,DIM,new Cell(0,64,1),SETTINGS).roads().isEmpty());
     }
 
+    @Test void clientDiscoveryAndFullScanAgreeAcrossWidthLimitsAndBends() {
+        Cell center=new Cell(0,64,0);
+        for(int width=2;width<=6;width++) {
+            Grid grid=iceStraight(width);
+            var found=discover(grid,DIM,center,SETTINGS);
+            assertEquals(width>=3 && width<=5,!found.isEmpty(),"width="+width);
+            assertEquals(scan(grid,DIM,center,SETTINGS).roads(),found);
+        }
+        for(Grid grid:List.of(offsetBend(),pairedBend(2),iceJunction(4,15))) {
+            BlockSource border=(x,y,z)->x<0?BlockSample.UNLOADED:grid.blockAt(x,y,z);
+            assertEquals(scan(border,DIM,center,SETTINGS).roads(),discover(border,DIM,center,SETTINGS));
+        }
+    }
+
     @Test void deletionReexaminesOldSegmentIds() {
         Grid grid=parallelRails();
         var previous=scan(grid,DIM,new Cell(0,64,0),SETTINGS);
@@ -238,6 +252,44 @@ class RoadDetectorTest {
                 .anyMatch(p->p.x()==.5&&p.z()==.5)).count());
     }
 
+    @Test void oneBlockCutStillUsesConfiguredRoadConnectionDistance() {
+        Grid grid=parallelRails();
+        for(int lane:new int[]{0,2}) grid.put(0,64,lane,BlockSample.AIR);
+        List<Road> roads=scan(grid,DIM,new Cell(0,64,0),SETTINGS).roads();
+        var graph=new Snapshot(1,List.of(),roads,List.of(),List.of());
+        Point start=new Point(DIM,-5.5,64.125,.5), target=new Point(DIM,5.5,64.125,.5);
+        assertEquals(target,new GraphEngine(graph,new GraphSettings(2,3,2,3)).resolve(start,target,false).orElseThrow());
+        assertEquals(-.5,new GraphEngine(graph,new GraphSettings(1.99,3,2,3)).resolve(start,target,false).orElseThrow().x());
+    }
+
+    @Test void twoGapBendNeedsAContinuousOffsetAndRespectsTheGapFilter() {
+        var onlyTwo=new DetectorSettings(1,2,2,3,5);
+        var onlyThree=new DetectorSettings(1,3,3,3,5);
+        Grid grid=offsetBend();
+        Cell origin=new Cell(0,64,0);
+        Point corner=new Point(DIM,.5,64.125,.5), shift=new Point(DIM,3.5,64.125,2.5);
+        var before=scan(grid,DIM,origin,onlyTwo).roads();
+        assertEquals(2,before.stream().filter(r->r.points().contains(corner)).count());
+        assertEquals(2,before.stream().filter(r->r.points().contains(shift)).count());
+        for(Road road:before)
+            assertEquals(List.of(road),validateCandidates(grid,DIM,List.of(road),onlyTwo));
+        assertTrue(scan(grid,DIM,origin,onlyThree).roads().stream().noneMatch(r->r.points().contains(corner)));
+        assertTrue(scan(pairedBend(2),DIM,origin,onlyTwo).roads().stream().noneMatch(r->r.points().contains(corner)));
+        grid.put(3,64,2,BlockSample.AIR);
+        var after=scan(grid,DIM,new Cell(3,64,2),onlyTwo);
+        assertTrue(after.roads().stream().noneMatch(r->r.points().contains(corner)));
+        assertTrue(before.stream().filter(r->r.points().contains(corner)).allMatch(r->after.examinedIds().contains(r.id())));
+    }
+
+    @Test void twoGapBendCannotBorrowAnUnconnectedPoweredPair() {
+        for(Cell broken:List.of(new Cell(1,64,0),new Cell(3,64,1),new Cell(4,64,2),new Cell(2,64,2))) {
+            Grid grid=offsetBend();
+            grid.put(broken.x(),broken.y(),broken.z(),BlockSample.AIR);
+            assertTrue(scan(grid,DIM,broken,SETTINGS).roads().stream().noneMatch(
+                    road->road.points().contains(new Point(DIM,.5,64.125,.5))),broken.toString());
+        }
+    }
+
     @Test void cornerRequiresBothLanesOnBothArms() {
         Grid grid=pairedBend(2);
         for(int x=3;x<=12;x++)grid.put(x,64,2,BlockSample.AIR);
@@ -279,6 +331,15 @@ class RoadDetectorTest {
         assertEquals(new Cell(0,64,0),candidateAnchor(DIM,old.id()).orElseThrow());
         assertTrue(candidateAnchor(DIM,old.id().replace(":0:64:0:",":00:64:0:")).isEmpty());
         assertTrue(candidateAnchor("minecraft:the_nether",old.id()).isEmpty());
+    }
+
+    private static Grid offsetBend() {
+        Grid grid=pairedBend(2);
+        grid.put(2,64,1,new BlockSample(Kind.RAIL,Shape.SOUTH_EAST,false));
+        grid.rail(2,2,Shape.NORTH_SOUTH,true);
+        grid.put(3,64,1,new BlockSample(Kind.RAIL,Shape.SOUTH_WEST,false));
+        grid.put(3,64,2,new BlockSample(Kind.RAIL,Shape.NORTH_EAST,false));
+        return grid;
     }
 
     private static Grid pairedBend(int separation) {

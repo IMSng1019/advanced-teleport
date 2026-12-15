@@ -1,6 +1,7 @@
 package advanced_teleport.gametest;
 
-import advanced_teleport.api.AdvancedTeleportApi;
+import advanced_teleport.api.*;
+import advanced_teleport.network.StationProtocol;
 import advanced_teleport.config.AtpConfig;
 import advanced_teleport.detection.DetectorSettings;
 import advanced_teleport.detection.MinecraftBlockSource;
@@ -110,6 +111,68 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
         } finally {
             AdvancedTeleportApi.unregister(server,"city",prefix+"city");
             AdvancedTeleportApi.unregister(server,"city",prefix+"unrelated");
+            original.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));service.reload();
+        }
+        context.complete();
+    }
+
+    @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=60,batchId="atp_namespaced_city")
+    public void administratorCanCreateAndRemoveNamespacedCity(TestContext context) throws Exception {
+        var world=context.getWorld();
+        var server=world.getServer();
+        String dim=world.getRegistryKey().getValue().toString();
+        String id="example:west_city_"+UUID.randomUUID();
+        var dispatcher=server.getCommandManager().getDispatcher();
+        try (var client=new TestClient(server,world,new Point(dim,6100,100,6100))) {
+            var admin=client.source().withLevel(2);
+            dispatcher.execute("atp city begin "+id,admin);
+            dispatcher.execute("atp city cancel",admin);
+            AdvancedTeleportApi.registerCity(server,rectangle(id,dim,6100,6100,6110,6110));
+            dispatcher.execute("atp city remove "+id,admin);
+            context.assertTrue(AdvancedTeleportApi.snapshot(server).cities().stream().noneMatch(c->c.id().equals(id)),
+                    "Namespaced city was not removed");
+        } finally {AdvancedTeleportApi.unregister(server,"city",id);}
+        context.complete();
+    }
+
+    @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=60,batchId="atp_strict_safe")
+    public void strictSafeLandingUsesStationAccessEvenOutsideRoadRadius(TestContext context) throws Exception {
+        var world=context.getWorld();
+        var server=world.getServer();
+        var service=AtpServer.get(server);
+        var original=service.config();
+        String dim=world.getRegistryKey().getValue().toString();
+        String id="safe:"+UUID.randomUUID();
+        Point from=new Point(dim,7200.5,200,7200.5),to=new Point(dim,7220.5,200,7200.5);
+        var source=new Point(dim,7200.5,200,7203);
+        var floor=BlockPos.ofFloored(to.x(),to.y()-1,to.z());
+        BlockState old=world.getBlockState(floor);
+        try {
+            var config=service.config();
+            config.mode="strict";config.safeLanding=true;
+            config.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));service.reload();
+            world.setBlockState(floor,Blocks.STONE.getDefaultState(),3);
+            AdvancedTeleportApi.registerRoad(server,new Road(id,dim,List.of(from,to),RoadKind.API,false));
+            AdvancedTeleportApi.registerStation(server,new Station(id+"a",id,from,false));
+            AdvancedTeleportApi.registerStation(server,new Station(id+"b",id,to,false));
+            try (var client=new TestClient(server,world,source)) {
+                service.request(client.source(),List.of(client.player),to);
+                client.answer(client.takeQuery(),copyForClient(service));
+                context.assertTrue(AtpServer.distanceSquared(AtpServer.point(client.player),to)<1e-8,
+                        "Station 2.5 blocks away must authorize strict safe landing");
+            }
+            world.setBlockState(floor,Blocks.AIR.getDefaultState(),3);
+            try (var client=new TestClient(server,world,source)) {
+                service.request(client.source(),List.of(client.player),to);
+                client.answer(client.takeQuery(),copyForClient(service));
+                context.assertTrue(AtpServer.distanceSquared(AtpServer.point(client.player),source)<1e-8,
+                        "Missing platform should cancel strict safe landing");
+            }
+        } finally {
+            world.setBlockState(floor,old,3);
+            AdvancedTeleportApi.unregister(server,"station",id+"a");
+            AdvancedTeleportApi.unregister(server,"station",id+"b");
+            AdvancedTeleportApi.unregister(server,"road",id);
             original.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));service.reload();
         }
         context.complete();
@@ -317,6 +380,53 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
         context.complete();
     }
 
+    @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=60,batchId="atp_station_bind")
+    public void versionedStationRequestChecksProjectionOwnershipAndReturnsResult(TestContext context) throws Exception {
+        var world=context.getWorld();
+        var server=world.getServer();
+        var service=AtpServer.get(server);
+        var dim=world.getRegistryKey().getValue().toString();
+        var token=UUID.randomUUID().toString();
+        var provider=new Identifier("atp_binding","marker_"+token);
+        String roadId="atp_binding:r"+token,stationId="atp_binding:s"+token;
+        var start=new Point(dim,9130.5,100.125,9100.5);
+        var end=new Point(dim,9138.5,100.125,9100.5);
+        var marker=new Point(dim,9131.5,100,9101.5);
+        var changes=new java.util.ArrayList<StationChange>();
+        var revisions=new java.util.ArrayList<Long>();
+        try (var client=new TestClient(server,world,marker);
+             var listener=AdvancedTeleportApi.onStationChanged((s,c)->{if(s==server && c.stationId().equals(stationId))changes.add(c);});
+             var graphListener=AdvancedTeleportApi.onGraphChanged((s,b,a)->{if(s==server)revisions.add(a.revision());})) {
+            var road=new Road(roadId,dim,List.of(start,end),RoadKind.API,false);
+            AdvancedTeleportApi.registerBatch(server,new RegistrationBatch(List.of(),List.of(road),List.of(),List.of()));
+            var selected=AdvancedTeleportApi.findRoadCandidates(server,marker,2,RoadKind.API).stream()
+                    .filter(c->c.roadId().equals(roadId)).findFirst().orElseThrow();
+            var station=selected.bind(service.snapshot(),stationId);
+            context.assertTrue(station.position().equals(new Point(dim,9131.5,100.125,9100.5)),"Wrong rail projection");
+            AdvancedTeleportApi.registerStationBindingProvider(provider,(player,pos,proposal)->player==client.player && marker.equals(pos));
+            var invalid=new Station(stationId,roadId,end,false);
+            context.assertTrue(client.propose(1,selected.revision(),provider,invalid,marker).code()==StationResult.Code.INVALID_STATION,
+                    "A different point on the same road was accepted");
+            var result=client.propose(2,selected.revision(),provider,station,marker);
+            context.assertTrue(result.accepted() && result.requestId()==2 && result.revision()==service.snapshot().revision(),"Missing station receipt");
+            context.assertTrue(client.propose(3,selected.revision(),provider,station,marker).code()==StationResult.Code.STALE_GRAPH,
+                    "Stale proposal was accepted");
+            context.assertTrue(client.propose(4,result.revision(),provider,station,marker).code()==StationResult.Code.UNCHANGED,
+                    "Idempotent submission should report unchanged");
+            context.assertTrue(revisions.size()==2 && changes.size()==1 && changes.get(0).after()==StationStatus.ACTIVE,"Unexpected callbacks");
+            AdvancedTeleportApi.unregister(server,EntryType.ROAD,roadId);
+            context.assertTrue(AdvancedTeleportApi.stationStatus(server,stationId)==StationStatus.MISSING_ROAD,"Lost station lifecycle");
+            AdvancedTeleportApi.registerRoad(server,new Road(roadId+"2",dim,road.points(),road.kind(),true));
+            AdvancedTeleportApi.rebindStation(server,stationId,roadId+"2",station.position());
+            context.assertTrue(changes.size()==3 && changes.get(2).after()==StationStatus.ACTIVE,"Rebind did not restore station");
+        } finally {
+            AdvancedTeleportApi.unregister(server,EntryType.STATION,stationId);
+            AdvancedTeleportApi.unregister(server,EntryType.ROAD,roadId);
+            AdvancedTeleportApi.unregister(server,EntryType.ROAD,roadId+"2");
+        }
+        context.complete();
+    }
+
     @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=200,batchId="atp_runtime_unload")
     public void witnessedRoadBreakThenChunkUnloadInvalidatesOnlyAutomaticData(TestContext context) {
         MinecraftServer server=context.getWorld().getServer();
@@ -467,7 +577,7 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
             channel.attr(ClientConnection.CLIENTBOUND_PROTOCOL_KEY).set(NetworkState.PLAY.getHandler(NetworkSide.CLIENTBOUND));
             handler=new ServerPlayNetworkHandler(server,connection,player,ConnectedClientData.createDefault(profile));
             PacketByteBuf registration=PacketByteBufs.create();
-            registration.writeBytes((Protocol.SNAPSHOT+"\0"+Protocol.TP_QUERY).getBytes(StandardCharsets.US_ASCII));
+            registration.writeBytes((Protocol.SNAPSHOT+"\0"+Protocol.TP_QUERY+"\0"+StationProtocol.RESULT).getBytes(StandardCharsets.US_ASCII));
             receive(new Identifier("minecraft","register"),registration);
             // UUID targets are resolved through the real world entity lookup, just like connected players.
             world.getChunk(player.getBlockPos());
@@ -516,6 +626,23 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
 
         void sendRoad(Protocol.RoadProposal proposal) {
             PacketByteBuf body=PacketByteBufs.create();Protocol.writeRoadProposal(body,proposal);receive(Protocol.ROAD_CHANGE,body);
+        }
+
+        StationResult propose(long request,long revision,Identifier provider,Station station,Point marker) {
+            PacketByteBuf body=PacketByteBufs.create();
+            StationProtocol.writeRequest(body,request,revision,provider,station,marker);
+            receive(StationProtocol.REQUEST,body);
+            Object packet;
+            while((packet=channel.readOutbound())!=null) {
+                if(!(packet instanceof CustomPayloadS2CPacket custom)||!custom.payload().id().equals(StationProtocol.RESULT))continue;
+                PacketByteBuf wire=PacketByteBufs.create();
+                try {
+                    custom.write(wire);
+                    if(!wire.readIdentifier().equals(StationProtocol.RESULT))throw new AssertionError("Wrong result channel");
+                    return StationProtocol.readResult(wire);
+                } finally {wire.release();}
+            }
+            throw new AssertionError("No station result received");
         }
 
         void sendStation(Protocol.StationProposal proposal) {

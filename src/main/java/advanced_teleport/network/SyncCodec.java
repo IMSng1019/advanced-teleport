@@ -27,15 +27,23 @@ public final class SyncCodec {
             return result;
         }
     }
+    static byte[] jsonBytes(Object value) {return JSON.toJson(value).getBytes(StandardCharsets.UTF_8);}
+
     public static byte[] encode(String worldName,AtpConfig config,Snapshot base,Snapshot target) {
         Envelope envelope=new Envelope(worldName,config,base==null?target:null,base==null?null:GraphDelta.between(base,target));
-        byte[] plain=JSON.toJson(envelope).getBytes(StandardCharsets.UTF_8);
-        if(plain.length>MAX_EXPANDED_BYTES)throw new IllegalArgumentException("Graph sync exceeds 64 MiB expanded limit");
+        byte[] plain=jsonBytes(envelope);
+        if(plain.length>MAX_EXPANDED_BYTES) {
+            if(base!=null)return encode(worldName,config,null,target);
+            throw new IllegalArgumentException("Graph sync exceeds 64 MiB expanded limit");
+        }
         try {
             var output=new ByteArrayOutputStream();
             try(var gzip=new GZIPOutputStream(output)){gzip.write(plain);}
             byte[] bytes=output.toByteArray();
-            if(bytes.length>SnapshotAssembly.MAX_BYTES)throw new IllegalArgumentException("Graph sync exceeds compressed limit");
+            if(bytes.length>SnapshotAssembly.MAX_BYTES) {
+                if(base!=null)return encode(worldName,config,null,target);
+                throw new IllegalArgumentException("Graph sync exceeds compressed limit");
+            }
             return bytes;
         } catch(IOException impossible){throw new IllegalStateException(impossible);}
     }

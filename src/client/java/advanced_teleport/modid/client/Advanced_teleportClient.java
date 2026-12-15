@@ -1,6 +1,7 @@
 package advanced_teleport.modid.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import advanced_teleport.api.AdvancedTeleportClientApi;
 import advanced_teleport.config.AtpConfig;
 import advanced_teleport.detection.DetectorSettings;
 import advanced_teleport.detection.MinecraftBlockSource;
@@ -75,6 +76,7 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     @Override public void onInitializeClient() {
         ClientPlayConnectionEvents.INIT.register((handler,client)->reset());
         ClientPlayConnectionEvents.DISCONNECT.register((handler,client)->reset());
+        AdvancedTeleportClientApi.initialize(() -> snapshot);
         ClientPlayNetworking.registerGlobalReceiver(Protocol.SNAPSHOT,(client,handler,buf,sender)->{
             try {
                 long transfer=buf.readLong();int index=buf.readVarInt(),count=buf.readVarInt();
@@ -182,8 +184,8 @@ public final class Advanced_teleportClient implements ClientModInitializer {
             Change change=changes.iterator().next();changes.remove(change);
             if(!client.world.getRegistryKey().getValue().toString().equals(change.dimension())||!client.world.isChunkLoaded(change.pos()))continue;
             BlockPos pos=change.pos();
-            var scan=RoadDetector.scan(new MinecraftBlockSource(client.world),change.dimension(),new RoadDetector.Cell(pos.getX(),pos.getY(),pos.getZ()),settings());
-            if(!enqueueProposals(change,scan.roads())){changed(client.world,pos);break;}
+            var roads=RoadDetector.discover(new MinecraftBlockSource(client.world),change.dimension(),new RoadDetector.Cell(pos.getX(),pos.getY(),pos.getZ()),settings());
+            if(!enqueueProposals(change,roads)){changed(client.world,pos);break;}
         }
         for(int i=0;i<2&&!proposals.isEmpty();i++){
             var out=PacketByteBufs.create();Protocol.writeRoadProposal(out,proposals.removeFirst());ClientPlayNetworking.send(Protocol.ROAD_CHANGE,out);

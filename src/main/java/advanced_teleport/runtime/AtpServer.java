@@ -7,6 +7,7 @@ import advanced_teleport.graph.GraphData.*;
 import advanced_teleport.modid.Advanced_teleport;
 import advanced_teleport.network.Protocol;
 import advanced_teleport.network.SnapshotAssembly;
+import advanced_teleport.network.SyncCapacity;
 import advanced_teleport.storage.*;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
@@ -37,8 +38,10 @@ public final class AtpServer implements AutoCloseable {
     private final MinecraftServer server;
     private final String worldName;
     private final Path configFile;
+    private final Path databasePath;
     private final AsyncGraphStore store;
     private final GraphEditor editor;
+    private final SyncCapacity capacity=new SyncCapacity();
     private final PortalTracker portals;
     private AtpConfig config;
     private GraphEngine engine;
@@ -82,27 +85,41 @@ public final class AtpServer implements AutoCloseable {
 
     public AtpServer(MinecraftServer server, Path root) throws Exception {
         this.server = server;
-        // Keep the complete logical save path: nested worlds may share the same leaf name.
         Path savesDirectory=server.getRunDirectory().toPath();
         if(!server.isDedicated())savesDirectory=savesDirectory.resolve("saves");
-        worldName=DataPaths.worldIdentity(savesDirectory,server.getSavePath(net.minecraft.util.WorldSavePath.ROOT));
         configFile = root.resolve("config.json");
         config = AtpConfig.load(configFile);
-        String bindAddress=Objects.toString(server.getServerIp(),"");
-        String endpoint = server.isDedicated() ? (bindAddress.isBlank() ? "0.0.0.0" : bindAddress)
-                + ":" + server.getServerPort() : "singleplayer";
-        Path directory = DataPaths.worldDirectory(root, endpoint, worldName);
-        store = new AsyncGraphStore(directory.resolve("graph.sqlite"));
-        Snapshot loaded = store.initial();
-        if(entryCount(loaded)>config.maxGraphEntries)throw new IllegalStateException("Saved graph exceeds maxGraphEntries; increase it in "+configFile);
-        editor = new GraphEditor(loaded, config.graphSettings());
-        portals=new PortalTracker(server,editor,()->config);
+        var location = WorldStorage.open(root, savesDirectory, server.getSavePath(net.minecraft.util.WorldSavePath.ROOT), endpoint(server));
+        worldName = location.id();
+        databasePath = location.database();
+        store = new AsyncGraphStore(databasePath, detectorSettings(config));
+        try {
+            Snapshot loaded = store.initial();
+            editor = new GraphEditor(loaded, config.graphSettings(), this::checkCapacity,
+                    (before,after)->advanced_teleport.api.AdvancedTeleportApi.notifyGraphChanged(server,before,after));
+            checkCapacity(snapshot());
+            portals=new PortalTracker(server,editor,()->config);
+        } catch (RuntimeException | Error failure) {
+            try { store.close(); } catch (Exception close) { failure.addSuppressed(close); }
+            throw failure;
+        }
         SERVERS.put(server, this);
-        Advanced_teleport.LOGGER.info("ATP world data: {} (revision {})", directory, loaded.revision());
+        Advanced_teleport.LOGGER.info("ATP world data: {} (revision {})", databasePath, snapshot().revision());
+    }
+
+    private static String endpoint(MinecraftServer server) {
+        if (!server.isDedicated()) return "singleplayer";
+        // SERVER_STARTING precedes setupServer. At this point only --port is applied.
+        if (server instanceof net.minecraft.server.dedicated.MinecraftDedicatedServer dedicated) {
+            var properties = dedicated.getProperties();
+            return WorldStorage.endpoint(properties.serverIp, server.getServerPort(), properties.serverPort);
+        }
+        return WorldStorage.endpoint(server.getServerIp(), server.getServerPort(), 0);
     }
 
     public static AtpServer get(MinecraftServer server) { return SERVERS.get(server); }
     public String worldName(){return worldName;}
+    public Path databasePath(){return databasePath;}
     public Snapshot snapshot() { return editor.snapshot(); }
     public AtpConfig config() { return Protocol.JSON.fromJson(Protocol.JSON.toJson(config), AtpConfig.class); }
     public boolean enabled() { return !config.mode.equals("off"); }
@@ -117,6 +134,7 @@ public final class AtpServer implements AutoCloseable {
         if (!server.isOnThread()) throw new IllegalStateException("ATP API must be called on the Minecraft server thread");
     }
     public GraphEditor editor() { requireThread(); return editor; }
+    private void checkCapacity(Snapshot graph) {capacity.check(worldName,config,graph);}
     public void checkRegistration(String type,String id) {
         requireThread();Snapshot s=snapshot();
         boolean exists=switch(type){
@@ -133,12 +151,14 @@ public final class AtpServer implements AutoCloseable {
         requireThread();var replacement=AtpConfig.load(configFile);
         if(entryCount(snapshot())>replacement.maxGraphEntries)throw new IllegalArgumentException("maxGraphEntries is smaller than the current graph");
         boolean detectionChanged=!detectorSettings(config).equals(detectorSettings(replacement));
+        capacity.check(worldName,replacement,snapshot());
         config = replacement; engine = null;
         pending.clear(); configEpoch++;
         if(detectionChanged){
             Set<String> automatic=new HashSet<>();
             for(Road road:snapshot().roads())if(!road.protectedEntry())automatic.add(road.id());
             editor.applyAutomatic(List.of(),automatic);
+            store.submit(snapshot(), detectorSettings(config));
             changes.clear();chunkJobs.clear();
             for(var chunk:List.copyOf(loadedChunks.values()))
                 if(chunk.getWorld() instanceof ServerWorld world)chunkLoaded(world,chunk);
@@ -264,24 +284,27 @@ public final class AtpServer implements AutoCloseable {
             portals.changed(world,change.pos());return;
         }
         var settings=detectorSettings(config);var source=new MinecraftBlockSource(world);
+        // Recheck just the known IDs for deletions. Discovery can then skip empty blocks
+        // instead of generating thousands of nonexistent road IDs on every change.
+        List<Road> existing=snapshot().roads().stream().filter(r->!r.protectedEntry()&&r.dimension().equals(change.dimension()))
+                .filter(r->RoadDetector.candidateAnchor(change.dimension(),r.id()).map(c->withinScan(c,change.pos(),settings)).orElse(false)).toList();
+        var checked=RoadDetector.validateExistingCandidates(source,change.dimension(),existing,settings);
+        Map<String,Road> accepted=new LinkedHashMap<>();
+        checked.accepted().forEach(r->accepted.put(r.id(),r));
         if(dirty.hasProposal){
-            List<Road> existing=snapshot().roads().stream().filter(r->!r.protectedEntry()&&r.dimension().equals(change.dimension()))
-                    .filter(r->RoadDetector.candidateAnchor(change.dimension(),r.id()).map(c->withinScan(c,change.pos(),settings)).orElse(false)).toList();
-            var checked=RoadDetector.validateExistingCandidates(source,change.dimension(),existing,settings);
-            Map<String,Road> accepted=new LinkedHashMap<>();checked.accepted().forEach(r->accepted.put(r.id(),r));
             var uploaded=RoadDetector.validateCandidates(source,change.dimension(),List.copyOf(dirty.proposals.values()),settings);
             acceptedRoadProposals+=uploaded.size();
             for(Road road:uploaded)accepted.put(road.id(),road);
-            Set<String> examined=new HashSet<>(checked.rejectedIds());examined.addAll(accepted.keySet());
-            if(dirty.authoritativeEdit)examined.addAll(checked.unknownIds());
-            applyObservations(List.copyOf(accepted.values()),examined);
             scheduleCompletenessScan(world,change.pos());
         }else{
-            var p=change.pos();var scan=RoadDetector.scan(source,change.dimension(),new RoadDetector.Cell(p.getX(),p.getY(),p.getZ()),settings);
-            Set<String> examined=new HashSet<>(scan.examinedIds());
-            if(dirty.authoritativeEdit)examined.addAll(affectedAutomaticIds(change,settings));
-            applyObservations(scan.roads(),examined);
+            var p=change.pos();
+            var center=new RoadDetector.Cell(p.getX(),p.getY(),p.getZ());
+            for(Road road:RoadDetector.discover(source,change.dimension(),center,settings))accepted.put(road.id(),road);
         }
+        Set<String> examined=new HashSet<>(checked.rejectedIds());
+        examined.addAll(accepted.keySet());
+        if(dirty.authoritativeEdit)examined.addAll(checked.unknownIds());
+        if(!examined.isEmpty())applyObservations(List.copyOf(accepted.values()),examined);
         portals.changed(world,change.pos());
     }
     private void scheduleCompletenessScan(ServerWorld world,BlockPos changed){
@@ -304,7 +327,18 @@ public final class AtpServer implements AutoCloseable {
         List<Road> accepted=new ArrayList<>();
         for(Road road:observed)if(known.contains(road.id())&&accepted.size()<room)accepted.add(road);
         for(Road road:observed)if(!known.contains(road.id())&&accepted.size()<room)accepted.add(road);
-        editor.applyAutomatic(accepted,examined);
+        try {
+            editor.applyAutomatic(accepted,examined);
+        } catch (SyncCapacity.Exceeded limit) {
+            // Do not retain broken roads just because their replacements cannot fit.
+            Map<String,Road> verified=new HashMap<>();
+            accepted.forEach(road->verified.put(road.id(),road));
+            Set<String> stale=new HashSet<>();
+            for(Road road:current.roads())
+                if(!road.protectedEntry() && examined.contains(road.id()) && !road.equals(verified.get(road.id()))) stale.add(road.id());
+            if(!stale.isEmpty())editor.applyAutomatic(List.of(),stale);
+            Advanced_teleport.LOGGER.warn("Cannot add detected roads: {}",limit.getMessage());
+        }
     }
 
     public void tick() {
@@ -323,7 +357,7 @@ public final class AtpServer implements AutoCloseable {
             if (player != null) message(player,"传送计算已超时，请等待数据同步后重试。");
             return true;
         });
-        if(clock%20==0&&store.persistedRevision()!=snapshot().revision())store.submit(snapshot());
+        if(clock%20==0&&(!store.healthy()||store.persistedRevision()!=snapshot().revision()))store.submit(snapshot(), detectorSettings(config));
         if (clock % 10 == 0) {
             Stamp current=new Stamp(snapshot().revision(),configEpoch);
             for (var player : server.getPlayerManager().getPlayerList()) {
@@ -457,7 +491,9 @@ public final class AtpServer implements AutoCloseable {
         if(!net.minecraft.world.World.isValid(BlockPos.ofFloored(landing.x(),landing.y(),landing.z()))){message(player,"图中的目标坐标超出世界允许范围。");return;}
         // Use vanilla command teleport preparation (wake up, chunk ticket and head rotation).
         // Graph-selected coordinates are absolute, even when the original command was relative.
-        if(!player.teleport(world(landing.dimension()),landing.x(),landing.y(),landing.z(),Set.of(),request.yaw(),request.pitch()))return;
+        ServerWorld destination=world(landing.dimension());
+        if(destination==null){message(player,"目标维度不可用，传送取消。");return;}
+        if(!player.teleport(destination,landing.x(),landing.y(),landing.z(),Set.of(),request.yaw(),request.pitch()))return;
         if(request.afterTeleport()!=null)request.afterTeleport().accept(player);
         if(!player.isFallFlying()) {
             player.setVelocity(player.getVelocity().multiply(1,0,1));
@@ -474,9 +510,14 @@ public final class AtpServer implements AutoCloseable {
             int offset=step==0?0:((step+1)/2)*(step%2==1?1:-1);
             double y=step==0?target.y():Math.floor(target.y())+offset;
             Point p=new Point(target.dimension(),target.x(),y,target.z());
-            if(strict && Math.abs(y-target.y())>1.5)continue;
-            Point reachable=engine().resolve(source,p,false).orElse(null);
-            if(reachable==null || distanceSquared(reachable,p)>1.01)continue;
+            // The station was already verified from the current source. Strict access may
+            // extend beyond the default road radius; only permit a small vertical adjustment.
+            if(strict) {
+                if(Math.abs(y-target.y())>Math.min(1.5,config.safeLandingVerticalRange))continue;
+            } else {
+                Point reachable=engine().resolve(source,p,false).orElse(null);
+                if(reachable==null || distanceSquared(reachable,p)>1.01)continue;
+            }
             BlockPos feet=BlockPos.ofFloored(p.x(),p.y(),p.z());
             if(!world.getWorldBorder().contains(feet)||world.isOutOfHeightLimit(feet)||world.isOutOfHeightLimit(feet.up()))continue;
             if(!world.getBlockState(feet).getFluidState().isEmpty()||!world.getBlockState(feet.up()).getFluidState().isEmpty())continue;
@@ -504,6 +545,16 @@ public final class AtpServer implements AutoCloseable {
     public static void message(ServerPlayerEntity player,String text){player.sendMessage(Text.literal("[ATP] "+text),false);}
     @Override public void close() throws Exception {
         SERVERS.remove(server);syncWorker.shutdownNow();
-        try{store.submit(snapshot());}finally{store.close();}
+        try {
+            var settings = detectorSettings(config);
+            var recovery = new RoadRecovery(settings);
+            changes.forEach((change,dirty) -> {
+                if (dirty.authoritativeEdit) {
+                    var pos = change.pos();
+                    recovery.mark(change.dimension(),pos.getX(),pos.getY(),pos.getZ());
+                }
+            });
+            store.submit(recovery.invalidate(snapshot()), settings);
+        } finally {store.close();}
     }
 }

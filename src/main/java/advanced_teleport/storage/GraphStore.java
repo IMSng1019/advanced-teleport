@@ -24,6 +24,7 @@ public final class GraphStore implements AutoCloseable {
     private static final int SCHEMA_VERSION = 2;
     private final Connection connection;
     private Snapshot saved;
+    private String detectorSignature;
     private Map<String,Map<String,Long>> ordinals=Map.of();
 
     public GraphStore(Path database) throws IOException, SQLException {
@@ -32,6 +33,13 @@ public final class GraphStore implements AutoCloseable {
         connection = DriverManager.getConnection("jdbc:sqlite:" + absolute);
         try {
             initialize();
+            // Additive v2 metadata; old worlds have no verified detector signature.
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE IF NOT EXISTS detector_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), signature TEXT NOT NULL)");
+                try (ResultSet row = statement.executeQuery("SELECT signature FROM detector_settings WHERE singleton=1")) {
+                    if (row.next()) detectorSignature = row.getString(1);
+                }
+            }
         } catch (SQLException | RuntimeException exception) {
             try { connection.close(); } catch (SQLException closeFailure) { exception.addSuppressed(closeFailure); }
             throw exception;
@@ -158,8 +166,14 @@ public final class GraphStore implements AutoCloseable {
     }
 
     public synchronized void save(Snapshot snapshot) throws SQLException {
+        save(snapshot, null);
+    }
+
+    synchronized String detectorSignature() { return detectorSignature; }
+
+    synchronized void save(Snapshot snapshot, String signature) throws SQLException {
         Snapshot before=saved==null?load():saved;
-        if(before.equals(snapshot))return;
+        if(before.equals(snapshot) && java.util.Objects.equals(signature, detectorSignature))return;
         var cities=plan("cities",before.cities(),snapshot.cities(),City::id);
         var roads=plan("roads",before.roads(),snapshot.roads(),Road::id);
         var stations=plan("stations",before.stations(),snapshot.stations(),Station::id);
@@ -174,12 +188,23 @@ public final class GraphStore implements AutoCloseable {
             writeRoads(roads.upserts());writeOrder("roads",roads.reordered());
             writeStations(stations.upserts());writeOrder("stations",stations.reordered());
             writePortals(portals.upserts());writeOrder("portals",portals.reordered());
+            if (signature != null) {
+                try (var statement = connection.prepareStatement("INSERT OR REPLACE INTO detector_settings VALUES (1,?)")) {
+                    statement.setString(1, signature);
+                    statement.executeUpdate();
+                }
+            } else if (detectorSignature != null) {
+                try (var statement = connection.createStatement()) {
+                    statement.executeUpdate("DELETE FROM detector_settings");
+                }
+            }
             try (PreparedStatement statement = connection.prepareStatement("UPDATE metadata SET revision=? WHERE singleton=1")) {
                 statement.setLong(1, snapshot.revision());
                 if (statement.executeUpdate() != 1) throw new SQLException("ATP graph metadata is missing");
             }
             connection.commit();
             saved=snapshot;
+            detectorSignature=signature;
             ordinals=Map.of("cities",cities.ordinals(),"roads",roads.ordinals(),"stations",stations.ordinals(),"portals",portals.ordinals());
         } catch (SQLException | RuntimeException exception) {
             try { connection.rollback(); } catch (SQLException rollbackFailure) { exception.addSuppressed(rollbackFailure); }

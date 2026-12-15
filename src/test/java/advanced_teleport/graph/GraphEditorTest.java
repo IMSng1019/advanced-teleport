@@ -1,10 +1,13 @@
 package advanced_teleport.graph;
 
 import advanced_teleport.graph.GraphData.*;
+import advanced_teleport.api.RegistrationBatch;
+import advanced_teleport.api.StationStatus;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Set;
+import java.util.ArrayList;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -81,5 +84,67 @@ class GraphEditorTest {
                 () -> editor.applyAutomatic(List.of(road("auto:unexpected", false)), Set.of("auto:near")));
         assertEquals(1, editor.snapshot().roads().size());
         assertEquals(1, editor.snapshot().revision());
+    }
+
+    @Test void newRoadsMustBeOpenAndNondegenerateWhileOldGraphsRemainEditable() {
+        Point a = point(0, 0), b = point(4, 0), c = point(4, 4);
+        Road old = new Road("legacy", a.dimension(), List.of(a, a), RoadKind.API, true);
+        Snapshot initial = new Snapshot(3, List.of(), List.of(old), List.of(), List.of());
+        GraphEditor editor = new GraphEditor(initial, settings);
+        for (List<Point> points : List.of(List.of(a, a), List.of(a, b, c, a), List.of(a, b, b, c))) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    editor.registerRoad(new Road("bad", a.dimension(), points, RoadKind.API, false)));
+        }
+        Point wrong = new Point("Not a dimension", 0, 0, 0);
+        assertThrows(IllegalArgumentException.class, () ->
+                editor.registerPortal(new PortalLink("bad-dimension", a, wrong, true)));
+        assertSame(initial, editor.snapshot());
+        editor.registerRoad(road("working", true));
+        assertTrue(editor.remove("road", old.id()));
+        assertEquals(List.of(road("working", true)), editor.snapshot().roads());
+    }
+
+    @Test void atomicBatchValidatesAgainstProposedRoadsAndNotifiesOnce() {
+        var observed = new ArrayList<Snapshot>();
+        GraphEditor editor = new GraphEditor(Snapshot.empty(), settings, s -> {}, (before, after) -> {
+            assertEquals(before.revision() + 1, after.revision());
+            observed.add(after);
+        });
+        Road road = road("demo:line", false);
+        Station west = new Station("demo:west", road.id(), point(0, 0), false);
+        Station east = new Station("demo:east", road.id(), point(10, 0), false);
+        var batch = new RegistrationBatch(List.of(), List.of(road), List.of(west, east), List.of());
+        assertTrue(editor.registerBatch(batch));
+        assertFalse(editor.registerBatch(batch));
+        assertEquals(List.of(editor.snapshot()), observed);
+        assertTrue(editor.snapshot().stations().stream().allMatch(Station::protectedEntry));
+        assertTrue(editor.snapshot().roads().get(0).protectedEntry());
+        var updated = new Road(road.id(), road.dimension(), List.of(point(0, 0), point(5, 0)), RoadKind.API, true);
+        assertThrows(IllegalArgumentException.class, () -> editor.registerBatch(
+                new RegistrationBatch(List.of(), List.of(updated), List.of(west, east), List.of())));
+        assertThrows(IllegalArgumentException.class, () -> editor.registerBatch(
+                new RegistrationBatch(List.of(), List.of(updated, road), List.of(), List.of())));
+        assertEquals(List.of(editor.snapshot()), observed);
+        assertEquals(StationStatus.ACTIVE, StationStatus.find(editor.snapshot(), east.id()));
+    }
+
+    @Test void rejectedCapacityNeverPublishesPartialBatchOrEvents() {
+        Snapshot initial = Snapshot.empty();
+        var editor = new GraphEditor(initial, settings, s -> {
+            if (s.roads().size() + s.stations().size() > 1) throw new IllegalStateException("Full");
+        }, (before, after) -> fail("Rejected batch reached listeners"));
+        assertThrows(IllegalStateException.class, () -> editor.registerBatch(new RegistrationBatch(
+                List.of(), List.of(road("r", false)), List.of(new Station("s", "r", point(1, 0), false)), List.of())));
+        assertSame(initial, editor.snapshot());
+    }
+
+    @Test void listenersCanReadCommittedStateButCannotStartNestedMutations() {
+        GraphEditor[] ref = new GraphEditor[1];
+        ref[0] = new GraphEditor(Snapshot.empty(), settings, s -> {}, (old, next) -> {
+            assertSame(next, ref[0].snapshot());
+            assertThrows(IllegalStateException.class, () -> ref[0].remove("road", "r"));
+        });
+        ref[0].registerRoad(road("r", false));
+        assertEquals(1, ref[0].snapshot().roads().size());
     }
 }

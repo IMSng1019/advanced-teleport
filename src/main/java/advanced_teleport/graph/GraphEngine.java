@@ -1,9 +1,11 @@
 package advanced_teleport.graph;
 
 import advanced_teleport.graph.GraphData.*;
+import java.awt.geom.Area;
+import java.awt.geom.Path2D;
 import java.util.*;
 
-/** A snapshot-derived graph. It never joins cities merely because their footprints overlap. */
+/** A snapshot-derived graph. Overlapping cities share a component but keep their own boundaries. */
 public final class GraphEngine {
     private static final double EPS = 1e-9;
     private final Snapshot snapshot;
@@ -152,6 +154,7 @@ public final class GraphEngine {
     }
 
     private void connectCities() {
+        connectOverlappingCities();
         for (int c=0;c<snapshot.cities().size();c++) {
             City city=snapshot.cities().get(c);
             for (int r=0;r<snapshot.roads().size();r++) {
@@ -160,6 +163,41 @@ public final class GraphEngine {
                         Geometry.roadIntersectsCity(road,city)) components.union(c,roadNode(r));
             }
         }
+    }
+
+    private void connectOverlappingCities() {
+        List<City> cities=snapshot.cities();
+        if (cities.size()<2) return;
+        Integer[] order=new Integer[cities.size()];
+        for (int i=0;i<order.length;i++) order[i]=i;
+        Arrays.sort(order,Comparator.comparing((Integer i)->cities.get(i).dimension())
+                .thenComparingDouble(i->cityBounds[i].minX()));
+        Area[] areas=new Area[cities.size()];
+        for (int i=0;i<order.length;i++) {
+            int a=order[i];
+            Bounds first=cityBounds[a];
+            for (int j=i+1;j<order.length;j++) {
+                int b=order[j];
+                Bounds second=cityBounds[b];
+                if (second.minX()>=first.maxX() || !cities.get(a).dimension().equals(cities.get(b).dimension())) break;
+                if (first.maxZ()<=second.minZ() || second.maxZ()<=first.minZ() || components.find(a)==components.find(b)) continue;
+                // Area discards points and lines. This handles shared edges, containment and concave footprints.
+                if (areas[a]==null) areas[a]=footprint(cities.get(a));
+                if (areas[b]==null) areas[b]=footprint(cities.get(b));
+                Area intersection=new Area(areas[a]);
+                intersection.intersect(areas[b]);
+                if (!intersection.isEmpty()) components.union(a,b);
+            }
+        }
+    }
+
+    private static Area footprint(City city) {
+        Path2D.Double polygon=new Path2D.Double();
+        List<Point> vertices=city.vertices();
+        polygon.moveTo(vertices.get(0).x(),vertices.get(0).z());
+        for (int i=1;i<vertices.size();i++) polygon.lineTo(vertices.get(i).x(),vertices.get(i).z());
+        polygon.closePath();
+        return new Area(polygon);
     }
 
     private RoadIndex connectRoads() {

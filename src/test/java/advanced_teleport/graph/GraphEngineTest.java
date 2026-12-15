@@ -47,9 +47,36 @@ class GraphEngineTest {
         assertTrue(engine.resolve(p(20,20),p(5,5),false).isEmpty());
     }
 
-    @Test void overlappingCitiesDoNotBecomeConnected() {
+    @Test void overlappingCitiesAllowOneHopBetweenExclusiveInteriors() {
         var engine = engine(List.of(city("a",0,0,10,10), city("b",8,0,30,10)), List.of(), List.of(), List.of());
-        assertPoint(p(10,5), engine.resolve(p(1,5),p(29,5),false).orElseThrow());
+        assertPoint(p(29,5), engine.resolve(p(1,5),p(29,5),false).orElseThrow());
+    }
+
+    @Test void touchingBoundsAreInsufficientForCityConnection() {
+        var l=new City("L",OVERWORLD,List.of(p(0,0),p(10,0),p(10,3),p(3,3),p(3,10),p(0,10)),false);
+        var nether=new City("n",NETHER,List.of(n(0,0),n(10,0),n(10,10)),true);
+        var graph=engine(List.of(l,city("edge",10,0,30,10), city("corner",10,3,20,5),
+                city("notch",4,4,9,9),nether),List.of(),List.of(),List.of());
+        assertEquals(List.of(l),graph.reachableCities(p(1,1),false));
+        assertPoint(p(10,1),graph.resolve(p(1,1),p(29,1),false).orElseThrow());
+    }
+
+    @Test void crossAndContainmentAndTransitiveOverlapDisconnectWhenBridgeRemoved() {
+        var a=city("a",0,4,20,6);
+        var b=city("b",9,0,11,10);
+        var c=city("c",7,8,14,12);
+        var inner=city("inside",8,9,9,10);
+        var same=city("duplicate",7,8,14,12);
+        var graph=engine(List.of(a,b,c,inner,same),List.of(),List.of(),List.of());
+        assertEquals(5,graph.reachableCities(p(1,5),false).size());
+        assertPoint(p(13,11),graph.resolve(p(1,5),p(13,11),false).orElseThrow());
+        assertEquals(List.of(a),engine(List.of(a,c,inner,same),List.of(),List.of(),List.of()).reachableCities(p(1,5),false));
+    }
+
+    @Test void gapDistanceIncludesThresholdButNeverLargerGaps() {
+        var graph=new GraphEngine(new Snapshot(0,List.of(),List.of(road("a",p(-10,0),p(-1,0)),
+                road("b",p(1,0),p(5,0)),road("c",p(8,0),p(15,0))),List.of(),List.of()),new GraphSettings(2,3,2,3));
+        assertPoint(p(5,0),graph.resolve(p(-10,0),p(15,0),false).orElseThrow());
     }
 
     @Test void detectsRoadCrossingCityEvenWhenBothEndpointsAreOutside() {
@@ -233,7 +260,7 @@ class GraphEngineTest {
         assertPoint(new Point(OVERWORLD,5,69,0),Geometry.closestOnRoad(new Point(OVERWORLD,10,64,0),slope));
     }
 
-    @Test void strictNearbyStationDoesNotBridgeAnOverlappingUnconnectedCity() {
+    @Test void strictStationCanReachOtherCityThroughPositiveAreaOverlap() {
         var engine=engine(List.of(city("a",0,0,10,10),city("b",8,0,30,10)),
                 List.of(road("a-road",p(1,1),p(9,1)),road("b-road",p(28,5),p(29,5))),
                 List.of(new Station("a-station","a-road",p(9,1),true),new Station("b-station","b-road",p(29,5),true)),List.of());
@@ -242,7 +269,7 @@ class GraphEngineTest {
         var separate=engine(List.of(city("a",0,0,10,10),city("b",8,0,30,10)),
                 List.of(road("a-road",p(1,1),p(7,1)),road("b-road",p(28,5),p(29,5))),
                 List.of(new Station("a-station","a-road",p(7,1),true),new Station("b-station","b-road",p(29,5),true)),List.of());
-        assertPoint(p(7,1),separate.resolve(p(8.5,1),p(29,5),true).orElseThrow());
+        assertPoint(p(29,5),separate.resolve(p(7,1),p(29,5),true).orElseThrow());
     }
 
     @Test void spatialIndexHandlesNegativeCoordinatesAndOverflowSegments() {
