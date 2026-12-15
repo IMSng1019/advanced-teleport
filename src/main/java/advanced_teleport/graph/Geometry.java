@@ -1,5 +1,6 @@
 package advanced_teleport.graph;
 
+import advanced_teleport.api.AtpCode;
 import advanced_teleport.graph.GraphData.City;
 import advanced_teleport.graph.GraphData.Point;
 import advanced_teleport.graph.GraphData.Road;
@@ -14,6 +15,7 @@ public final class Geometry {
     private Geometry() {}
 
     public static double distanceSquared(Point a, Point b) {
+        requirePoints(a,b);
         if (!a.dimension().equals(b.dimension())) return Double.POSITIVE_INFINITY;
         return square(a.x()-b.x()) + square(a.y()-b.y()) + square(a.z()-b.z());
     }
@@ -90,12 +92,14 @@ public final class Geometry {
     private static void requireRectangle(Point a,Point extent) {
         requireSameDimension(a,extent);
         if(a.x()!=extent.x()&&a.y()!=extent.y()&&a.z()!=extent.z())
-            throw new IllegalArgumentException("Expected an axis-aligned rectangle");
+            throw AtpCode.INVALID_PORTAL.invalid("Expected an axis-aligned rectangle");
     }
 
     public static Point closestOnRoad(Point point, Road road) {
+        if (road == null) throw AtpCode.INVALID_ROAD.missing("road");
+        if (point == null) throw AtpCode.INVALID_POINT.missing("point");
         if (!point.dimension().equals(road.dimension()))
-            throw new IllegalArgumentException("Cannot project between dimensions");
+            throw AtpCode.INVALID_DIMENSION.invalid("Cannot project between dimensions");
         Point best = road.points().get(0);
         double bestDistance = distanceSquared(point, best);
         for (int i=1; i<road.points().size(); i++) {
@@ -107,20 +111,26 @@ public final class Geometry {
     }
 
     public static double distanceToRoadSquared(Point point, Road road) {
+        if (road == null) throw AtpCode.INVALID_ROAD.missing("road");
+        if (point == null) throw AtpCode.INVALID_POINT.missing("point");
         if (!point.dimension().equals(road.dimension())) return Double.POSITIVE_INFINITY;
         return distanceSquared(point, closestOnRoad(point, road));
     }
 
     public static boolean contains(City city, Point point) {
+        if (city == null) throw AtpCode.INVALID_CITY.missing("city");
+        if (point == null) throw AtpCode.INVALID_POINT.missing("point");
         if (!city.dimension().equals(point.dimension())) return false;
         return containsXZ(city.vertices(),point.x(),point.z());
     }
 
     /** Polygon boundaries count as inside; the closing edge is implicit. */
     public static boolean containsXZ(List<Point> polygon, double x, double z) {
+        if (polygon == null) throw AtpCode.INVALID_CITY.missing("polygon");
         boolean inside=false;
         for (int i=0,j=polygon.size()-1; i<polygon.size(); j=i++) {
             Point a=polygon.get(j),b=polygon.get(i);
+            requirePoints(a,b);
             if (onSegmentXZ(a.x(),a.z(),b.x(),b.z(),x,z)) return true;
             if ((a.z()>z)!=(b.z()>z) && x < (b.x()-a.x())*(z-a.z())/(b.z()-a.z())+a.x()) inside=!inside;
         }
@@ -129,8 +139,10 @@ public final class Geometry {
 
     /** Cities have no altitude limit: projecting to their footprint preserves requested Y. */
     public static Point closestInCity(Point point, City city) {
+        if (city == null) throw AtpCode.INVALID_CITY.missing("city");
+        if (point == null) throw AtpCode.INVALID_POINT.missing("point");
         if (!point.dimension().equals(city.dimension()))
-            throw new IllegalArgumentException("Cannot project between dimensions");
+            throw AtpCode.INVALID_DIMENSION.invalid("Cannot project between dimensions");
         if (contains(city,point)) return point;
         Point best=null;
         double bestDistance=Double.POSITIVE_INFINITY;
@@ -147,6 +159,8 @@ public final class Geometry {
     }
 
     public static boolean roadIntersectsCity(Road road, City city) {
+        if (city == null) throw AtpCode.INVALID_CITY.missing("city");
+        if (road == null) throw AtpCode.INVALID_ROAD.missing("road");
         if (!road.dimension().equals(city.dimension())) return false;
         for (int i=1; i<road.points().size(); i++) {
             Point a=road.points().get(i-1),b=road.points().get(i);
@@ -159,6 +173,7 @@ public final class Geometry {
 
     /** Squared minimum distance between two finite line segments, including degenerate segments. */
     public static double segmentDistanceSquared(Point a, Point b, Point c, Point d) {
+        requirePoints(a,c);
         if (!a.dimension().equals(c.dimension())) return Double.POSITIVE_INFINITY;
         requireSameDimension(a,b);
         requireSameDimension(c,d);
@@ -186,6 +201,8 @@ public final class Geometry {
     }
 
     public static boolean segmentsIntersectXZ(Point a, Point b, Point c, Point d) {
+        requirePoints(a,b);
+        requirePoints(c,d);
         double o1=orientation(a,b,c),o2=orientation(a,b,d),o3=orientation(c,d,a),o4=orientation(c,d,b);
         if (((o1>EPS && o2 < -EPS)||(o1 < -EPS && o2>EPS)) &&
                 ((o3>EPS && o4 < -EPS)||(o3 < -EPS && o4>EPS))) return true;
@@ -196,9 +213,11 @@ public final class Geometry {
     }
 
     public static boolean isSimplePolygon(List<Point> polygon) {
+        if (polygon == null) throw AtpCode.INVALID_CITY.missing("polygon");
         double area=0;
         for (int i=0;i<polygon.size();i++) {
             Point a=polygon.get(i),b=polygon.get((i+1)%polygon.size());
+            requirePoints(a,b);
             if (Math.abs(a.x()-b.x())<=EPS && Math.abs(a.z()-b.z())<=EPS) return false;
             // Translate before area calculation to retain precision near world boundaries.
             Point origin=polygon.get(0);
@@ -220,7 +239,11 @@ public final class Geometry {
     private static double clamp(double t) { return Math.max(0,Math.min(1,t)); }
     private static double clamp(double value,double minimum,double maximum) {return Math.max(minimum,Math.min(maximum,value));}
     private static double square(double x) { return x*x; }
+    private static void requirePoints(Point a,Point b) {
+        if (a == null || b == null) throw AtpCode.INVALID_POINT.missing("geometry point");
+    }
     private static void requireSameDimension(Point a,Point b) {
-        if (!a.dimension().equals(b.dimension())) throw new IllegalArgumentException("Geometry dimensions differ");
+        requirePoints(a,b);
+        if (!a.dimension().equals(b.dimension())) throw AtpCode.INVALID_DIMENSION.invalid("Geometry dimensions differ");
     }
 }

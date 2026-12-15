@@ -380,6 +380,44 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
         context.complete();
     }
 
+    @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=60,batchId="atp_common_results")
+    public void commonResultsCoverEveryGraphTypeAndPreserveRevisionOnFailure(TestContext context) {
+        var server=context.getWorld().getServer();
+        var dim=context.getWorld().getRegistryKey().getValue().toString();
+        String id="unified:"+UUID.randomUUID();
+        var a=new Point(dim,1000,101,1001);
+        var b=new Point(dim,1004,101,1001);
+        var city=rectangle(id,dim,1000,1000,1004,1004);
+        long revision=AdvancedTeleportApi.snapshot(server).revision();
+        try {
+            var bad=AdvancedTeleportApi.tryRegisterCity(server,id,dim,List.of(a,b));
+            context.assertTrue(bad.code()==AtpCode.INVALID_CITY && bad.revision()==revision,"Invalid polygon code/revision");
+            context.assertTrue(AdvancedTeleportApi.tryRegisterCity(server,city).changed(),"City not created");
+            context.assertTrue(AdvancedTeleportApi.tryRegisterCity(server,city).code()==AtpCode.UNCHANGED,"Idempotent city");
+            var noRoad=AdvancedTeleportApi.tryRegisterStation(server,new Station(id,id,a,false));
+            context.assertTrue(noRoad.code()==AtpCode.ROAD_NOT_FOUND && noRoad.revision()==revision+1,"Missing road");
+            context.assertTrue(AdvancedTeleportApi.tryRegisterRoad(server,id,dim,List.of(a,a),RoadKind.API).code()==AtpCode.INVALID_ROAD,"Zero-length segment");
+            var road=new Road(id,dim,List.of(a,b),RoadKind.API,true);
+            context.assertTrue(AdvancedTeleportApi.tryRegisterRoad(server,road).changed(),"Road not created");
+            var selected=AdvancedTeleportApi.findRoadCandidates(server,a,0).stream().filter(r->id.equals(r.roadId())).findFirst().orElseThrow();
+            context.assertTrue(AdvancedTeleportApi.tryRegisterStation(server,id,selected).changed(),"Station not created");
+            context.assertTrue(AdvancedTeleportApi.tryRebindStation(server,id,selected).code()==AtpCode.STALE_GRAPH,"Stale selection");
+            var rejected=AdvancedTeleportApi.tryRegisterBatch(server,new RegistrationBatch(List.of(),List.of(road,road),List.of(),List.of()));
+            context.assertTrue(rejected.code()==AtpCode.ID_CONFLICT && rejected.revision()==revision+3,"Duplicate batch not rejected");
+            var invalidExtent=new Point(dim,1001,102,1002);
+            context.assertTrue(AdvancedTeleportApi.tryRegisterPortal(server,id,a,b,invalidExtent,b).code()==AtpCode.INVALID_PORTAL,"Invalid portal");
+            context.assertTrue(AdvancedTeleportApi.tryRegisterPortal(server,new PortalLink(id,a,b,false)).changed(),"Portal not created");
+            for(EntryType type:EntryType.values()) {
+                context.assertTrue(AdvancedTeleportApi.tryUnregister(server,type,id).changed(),"Removal failed for "+type);
+                context.assertTrue(AdvancedTeleportApi.tryUnregister(server,type,id).code()==AtpCode.NOT_FOUND,"Missing record for "+type);
+            }
+            context.assertTrue(AdvancedTeleportApi.snapshot(server).revision()==revision+8,"Failed operation changed revision");
+        } finally {
+            for(EntryType type:EntryType.values()) AdvancedTeleportApi.unregister(server,type,id);
+        }
+        context.complete();
+    }
+
     @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=60,batchId="atp_station_bind")
     public void versionedStationRequestChecksProjectionOwnershipAndReturnsResult(TestContext context) throws Exception {
         var world=context.getWorld();
@@ -405,6 +443,13 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
             context.assertTrue(station.position().equals(new Point(dim,9131.5,100.125,9100.5)),"Wrong rail projection");
             AdvancedTeleportApi.registerStationBindingProvider(provider,(player,pos,proposal)->player==client.player && marker.equals(pos));
             var invalid=new Station(stationId,roadId,end,false);
+            var orphan=new Station(stationId,roadId+"_missing",start,false);
+            var precise=client.propose(10,selected.revision(),provider,orphan,marker);
+            context.assertTrue(precise.commonCode()==AtpCode.ROAD_NOT_FOUND,"Missing precise station error");
+            try (var legacy=new TestClient(server,world,marker,false)) {
+                var compatible=legacy.propose(11,selected.revision(),provider,orphan,marker);
+                context.assertTrue(compatible.code()==StationResult.Code.INVALID_STATION,"V2 cannot decode new error names");
+            }
             context.assertTrue(client.propose(1,selected.revision(),provider,invalid,marker).code()==StationResult.Code.INVALID_STATION,
                     "A different point on the same road was accepted");
             var result=client.propose(2,selected.revision(),provider,station,marker);
@@ -566,8 +611,14 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
         final ServerPlayerEntity player;
         final ServerPlayNetworkHandler handler;
         final EmbeddedChannel channel;
+        final boolean detailed;
 
         TestClient(MinecraftServer server,ServerWorld world,Point position) {
+            this(server,world,position,true);
+        }
+
+        TestClient(MinecraftServer server,ServerWorld world,Point position,boolean detailed) {
+            this.detailed=detailed;
             GameProfile profile=new GameProfile(UUID.randomUUID(),"ATP_Wire_Test");
             player=new ServerPlayerEntity(server,world,profile,SyncedClientOptions.createDefault());
             player.refreshPositionAndAngles(position.x(),position.y(),position.z(),47,11);
@@ -577,7 +628,9 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
             channel.attr(ClientConnection.CLIENTBOUND_PROTOCOL_KEY).set(NetworkState.PLAY.getHandler(NetworkSide.CLIENTBOUND));
             handler=new ServerPlayNetworkHandler(server,connection,player,ConnectedClientData.createDefault(profile));
             PacketByteBuf registration=PacketByteBufs.create();
-            registration.writeBytes((Protocol.SNAPSHOT+"\0"+Protocol.TP_QUERY+"\0"+StationProtocol.RESULT).getBytes(StandardCharsets.US_ASCII));
+            String channels=Protocol.SNAPSHOT+"\0"+Protocol.TP_QUERY+"\0"+StationProtocol.RESULT;
+            if(detailed)channels+="\0advanced_teleport:station_result_v3";
+            registration.writeBytes(channels.getBytes(StandardCharsets.US_ASCII));
             receive(new Identifier("minecraft","register"),registration);
             // UUID targets are resolved through the real world entity lookup, just like connected players.
             world.getChunk(player.getBlockPos());
@@ -634,11 +687,14 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
             receive(StationProtocol.REQUEST,body);
             Object packet;
             while((packet=channel.readOutbound())!=null) {
-                if(!(packet instanceof CustomPayloadS2CPacket custom)||!custom.payload().id().equals(StationProtocol.RESULT))continue;
+                if(!(packet instanceof CustomPayloadS2CPacket custom))continue;
+                String channelName=custom.payload().id().toString();
+                if(!channelName.equals("advanced_teleport:station_result_v3")&&!channelName.equals(StationProtocol.RESULT.toString()))continue;
                 PacketByteBuf wire=PacketByteBufs.create();
                 try {
                     custom.write(wire);
-                    if(!wire.readIdentifier().equals(StationProtocol.RESULT))throw new AssertionError("Wrong result channel");
+                    if(!wire.readIdentifier().toString().equals(detailed?"advanced_teleport:station_result_v3":StationProtocol.RESULT.toString()))
+                        throw new AssertionError("Wrong result channel");
                     return StationProtocol.readResult(wire);
                 } finally {wire.release();}
             }

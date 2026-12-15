@@ -1,6 +1,7 @@
 package advanced_teleport.network;
 
 import advanced_teleport.config.AtpConfig;
+import advanced_teleport.api.AtpCode;
 import advanced_teleport.graph.GraphData.*;
 import java.util.List;
 import java.util.Map;
@@ -8,7 +9,8 @@ import java.util.WeakHashMap;
 
 /** Per-server preflight. Deltas must never grow an authoritative graph beyond the join packet budget. */
 public final class SyncCapacity {
-    public static final class Exceeded extends IllegalStateException {
+    public static final class Exceeded extends IllegalStateException implements AtpCode.Coded {
+        @Override public AtpCode code() { return AtpCode.LIMIT_REACHED; }
         public Exceeded(String message) { super(message); }
     }
 

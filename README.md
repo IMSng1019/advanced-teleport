@@ -7,7 +7,7 @@
 ## 安装与构建
 
 1. 客户端和服务端均安装 Minecraft 1.20.4、Fabric Loader 0.16.10 或更高兼容版本，以及适用于 1.20.4 的 Fabric API。项目使用 Fabric API `0.97.3+1.20.4` 构建。
-2. 客户端和服务端均使用 `advanced_teleport-1.1.0.jar`，替换旧 JAR，不要同时安装多个版本或 `-sources.jar`。1.1.0 改变了城市连通和道路检测规则，两端版本不一致时可能无法通过落点复核。
+2. 客户端和服务端均使用 `advanced_teleport-1.2.0.jar`，替换旧 JAR，不要同时安装多个版本或 `-sources.jar`。两端版本不一致时可能无法通过落点复核。
 3. 游戏运行需要 Java 17 或以上。SQLite JDBC 已嵌入 ATP JAR；**Fabric API 仍需单独安装**。
 
 从源码构建时使用 **JDK 21** 运行 Gradle；生成的模组字节码目标版本为 Java 17：
@@ -39,7 +39,7 @@ Linux/macOS：
 ```text
 游戏或服务端目录/
 ├─ mods/
-│  └─ advanced_teleport-1.1.0.jar
+│  └─ advanced_teleport-1.2.0.jar
 └─ advanced_teleport/
    ├─ config.json
    └─ 地址端口+世界名称-UUID/
@@ -130,6 +130,8 @@ API 注册的城市、道路、站点与传送门会强制带保护标记。自�
 检测范围会随最大道路宽度和弯道间隔扩大，提高参数可能增加计算量。距离参数必须是有限数值。配置文件上限为 64 KiB。
 
 ## 命令
+
+ATP 命令失败时显示固定编号和中文说明，例如 `[ATP-3002] 严格模式需要靠近有效站点`。接入模组可通过 `AtpResult.code()` 判断错误。详见 [统一结果码与城市注册示例](docs/error-codes.md)。
 
 | 命令 | 用途 |
 | --- | --- |

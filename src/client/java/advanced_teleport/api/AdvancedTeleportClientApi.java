@@ -26,7 +26,8 @@ public final class AdvancedTeleportClientApi {
     public static void initialize(Supplier<Snapshot> activeSnapshot) {
         graph = Objects.requireNonNull(activeSnapshot);
         ClientPlayConnectionEvents.INIT.register((handler,client)->disconnected=false);
-        ClientPlayNetworking.registerGlobalReceiver(StationProtocol.RESULT, (client, handler, buf, sender) -> {
+        for (Identifier resultChannel:List.of(StationProtocol.RESULT,StationProtocol.DETAILED_RESULT))
+            ClientPlayNetworking.registerGlobalReceiver(resultChannel, (client, handler, buf, sender) -> {
             try {
                 StationResult result = StationProtocol.readResult(buf);
                 client.execute(() -> {
@@ -62,7 +63,7 @@ public final class AdvancedTeleportClientApi {
 
     private static MinecraftClient client() {
         MinecraftClient client = MinecraftClient.getInstance();
-        if (!client.isOnThread()) throw new IllegalStateException("Call ATP client API on the client thread");
+        if (!client.isOnThread()) throw AtpCode.WRONG_THREAD.state("Call ATP client API on the client thread");
         return client;
     }
 

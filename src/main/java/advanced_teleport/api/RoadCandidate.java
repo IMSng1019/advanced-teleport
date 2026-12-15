@@ -5,7 +5,6 @@ import advanced_teleport.graph.GraphData.*;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Objects;
 
 /** Closest point on one polyline. No automatic choice is made at junctions. */
 public record RoadCandidate(String roadId, Point position, double distance, RoadKind kind, long revision, Point marker) {
@@ -14,9 +13,10 @@ public record RoadCandidate(String roadId, Point position, double distance, Road
     }
 
     public static List<RoadCandidate> find(Snapshot graph, Point point, double radius, RoadKind kind) {
-        Objects.requireNonNull(point);
+        if (point == null) throw AtpCode.INVALID_POINT.missing("query point");
+        if (graph == null) throw AtpCode.INVALID_ARGUMENT.missing("graph");
         if (!Double.isFinite(radius) || radius < 0)
-            throw new IllegalArgumentException("Radius must be finite and nonnegative");
+            throw AtpCode.INVALID_ARGUMENT.invalid("Radius must be finite and nonnegative");
         var matches = new ArrayList<RoadCandidate>();
         for (Road road : graph.roads()) {
             if ((kind != null && kind != road.kind()) || !road.dimension().equals(point.dimension())) continue;
@@ -29,18 +29,21 @@ public record RoadCandidate(String roadId, Point position, double distance, Road
     }
 
     static Station project(Snapshot graph, String id, String roadId, Point marker, Point claimed) {
+        if (graph == null) throw AtpCode.INVALID_ARGUMENT.missing("graph");
+        if (marker == null || claimed == null) throw AtpCode.INVALID_POINT.missing("marker or claimed projection");
         for (Road road : graph.roads()) {
             if (!road.id().equals(roadId)) continue;
             Point projected = Geometry.closestOnRoad(marker, road);
             if (Geometry.distanceSquared(projected, claimed) > 1e-12)
-                throw new IllegalArgumentException("Selected road projection differs from the current graph");
+                throw AtpCode.INVALID_STATION.invalid("Selected road projection differs from the current graph");
             return new Station(id, roadId, projected, false);
         }
-        throw new IllegalArgumentException("Selected road no longer exists");
+        throw AtpCode.ROAD_NOT_FOUND.invalid("Selected road no longer exists");
     }
 
     public Station bind(Snapshot graph, String id) {
-        if (graph.revision() != revision) throw new IllegalStateException("Road selection is stale");
+        if (graph == null) throw AtpCode.INVALID_ARGUMENT.missing("graph");
+        if (graph.revision() != revision) throw AtpCode.STALE_GRAPH.state("Road selection is stale");
         return project(graph, id, roadId, marker, position);
     }
 }

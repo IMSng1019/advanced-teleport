@@ -1,4 +1,6 @@
-# Advanced Teleport 1.1.0 注册 API
+# Advanced Teleport 1.2.0 注册 API
+
+1.2.0 新增统一结果类型 `AtpResult`。建议新接入的模组使用 `tryRegisterCity`、`tryRegisterRoad`、`tryRegisterStation`、`tryRegisterPortal`、`tryRegisterBatch`、`tryRebindStation` 和 `tryUnregister`。可直接读取 `result.code()`、`result.id()`、`result.reason()` 与 `result.revision()`。完整说明和可复制的城市注册示例见 [统一结果码](error-codes.md)。
 
 ATP 提供服务端 Java API，供站点模组、城市模组和特殊道路模组注册交通数据。服务端入口是 `advanced_teleport.api.AdvancedTeleportApi`；客户端站点提交入口是 `advanced_teleport.api.AdvancedTeleportClientApi`。客户端提交需要通过接入模组安装在服务端的校验器，不能自行授予保护标记。
 
@@ -11,7 +13,7 @@ ATP 提供服务端 Java API，供站点模组、城市模组和特殊道路模�
   "depends": {
     "minecraft": "~1.20.4",
     "fabric-api": "*",
-    "advanced_teleport": ">=1.1.0"
+    "advanced_teleport": ">=1.2.0"
   }
 }
 ```
@@ -20,7 +22,7 @@ ATP 提供服务端 Java API，供站点模组、城市模组和特殊道路模�
 
 ```groovy
 dependencies {
-    modImplementation files('libs/advanced_teleport-1.1.0.jar')
+    modImplementation files('libs/advanced_teleport-1.2.0.jar')
 }
 ```
 
@@ -50,7 +52,7 @@ dependencies {
 | `AdvancedTeleportClientApi.requestStationRegistration(provider, station, revision, callback)` | 已知 ID 和线上坐标时，提交站点及选择时的图版本 |
 | `AdvancedTeleportClientApi.requestStationRegistration(provider, station)` | 客户端发送站点提案；返回 `true` 仅表示已发送，不表示已获准注册 |
 
-注册是按类型和 ID 执行的 upsert。内容没有变化时不增加版本；一次有效变更只增加一次路网版本，随后由 ATP 保存并同步。调用失败会抛出异常，接入模组应向管理员给出可理解的错误信息。
+注册按类型和 ID 新增或更新。内容没有变化时不增加版本。一次有效变更只增加一次路网版本，随后由 ATP 保存并同步。原有抛异常的注册方法保留，可用 `AtpCode.from(e)` 读取错误码。
 
 推荐 ID 采用 `你的模组ID:本地名称`。**`auto:` 为保留前缀**，公共注册 API 拒绝使用它。不同世界各自保存这些 ID。同一世界所有维度共享每种记录的 ID 空间。使用方块坐标生成 ID 时，应把维度也编码进去。
 
@@ -329,7 +331,7 @@ public final class StationDemoClient implements ClientModInitializer {
     "minecraft": "~1.20.4",
     "java": ">=17",
     "fabric-api": "*",
-    "advanced_teleport": ">=1.1.0"
+    "advanced_teleport": ">=1.2.0"
   }
 }
 ```
@@ -340,12 +342,16 @@ public final class StationDemoClient implements ClientModInitializer {
 
 新重载返回请求编号。`callback` 在客户端线程接收 `StationResult`，可读 `requestId()`、`code()`、`reason()`、`revision()` 和 `accepted()`。本地检查失败可能在方法返回前就触发回调。请依据回执中的编号关联请求。服务端回执可能先于对应的路网同步抵达。客户端本地失败或服务端图不可用时版本为 -1。
 
+回调中可直接使用 `result.commonCode()` 或 `result.asResult()` 对接统一结果码。
+
 | 结果码 | 接入方处理 |
 | --- | --- |
 | `ACCEPTED`、`UNCHANGED` | 已接受。后者表示此前已登记，版本不变 |
 | `STALE_GRAPH`、`NOT_SYNCED` | 等待同步，重新确认选路 |
 | `UNKNOWN_PROVIDER`、`UNSUPPORTED` | 检查两端模组与服务端处理器 |
 | `DENIED`、`ID_CONFLICT`、`INVALID_STATION` | 核对权限、设施、ID 与位置 |
+| `ROAD_NOT_FOUND`、`INVALID_DIMENSION`、`INVALID_POINT` | 检查路段是否消失、站点维度与投影点 |
+| `INVALID_ID`、`RESERVED_ID`、`REENTRANT_WRITE` | 检查命名空间及写入时机，避免在变更事件中再次写入 |
 | `LIMIT_REACHED`、`RATE_LIMITED`、`INTERNAL_ERROR` | 检查容量、提交频率或服务端日志 |
 | `DISCONNECTED`、`TIMEOUT` | 结果未定，恢复同步后先查询站点状态 |
 

@@ -14,6 +14,7 @@ import net.minecraft.util.Identifier;
 public final class StationProtocol {
     public static final Identifier REQUEST = new Identifier("advanced_teleport", "station_proposal_v2");
     public static final Identifier RESULT = new Identifier("advanced_teleport", "station_result_v2");
+    public static final Identifier DETAILED_RESULT = new Identifier("advanced_teleport", "station_result_v3");
 
     public static void writeRequest(PacketByteBuf buf, long requestId, long revision, Identifier provider, Station station) {
         writeRequest(buf, requestId, revision, provider, station, null);
@@ -44,7 +45,9 @@ public final class StationProtocol {
                 var proposal = Protocol.readStationProposal(buf);
                 Point marker = buf.readBoolean() ? Protocol.readPoint(buf) : null;
                 server.execute(() -> {
-                    if (player.networkHandler != handler || !ServerPlayNetworking.canSend(player, RESULT)) return;
+                    if (player.networkHandler != handler) return;
+                    boolean detailed=ServerPlayNetworking.canSend(player,DETAILED_RESULT);
+                    if (!detailed && !ServerPlayNetworking.canSend(player,RESULT)) return;
                     StationResult result;
                     try {
                         result = AdvancedTeleportApi.submitStationProposal(player, requestId, revision,
@@ -55,9 +58,9 @@ public final class StationProtocol {
                     }
                     PacketByteBuf reply = PacketByteBufs.create();
                     reply.writeLong(result.requestId());
-                    reply.writeString(result.code().name(), 32);
+                    reply.writeString((detailed ? result.code() : result.code().legacy()).name(), 32);
                     reply.writeLong(result.revision());
-                    ServerPlayNetworking.send(player, RESULT, reply);
+                    ServerPlayNetworking.send(player, detailed ? DETAILED_RESULT : RESULT, reply);
                 });
             } catch (RuntimeException malformed) {
                 Advanced_teleport.LOGGER.debug("Rejected malformed ATP station request from {}", player.getUuid());

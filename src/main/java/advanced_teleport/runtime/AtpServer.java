@@ -1,5 +1,6 @@
 package advanced_teleport.runtime;
 
+import advanced_teleport.api.AtpCode;
 import advanced_teleport.config.AtpConfig;
 import advanced_teleport.detection.*;
 import advanced_teleport.graph.*;
@@ -131,7 +132,7 @@ public final class AtpServer implements AutoCloseable {
         return engine;
     }
     public void requireThread() {
-        if (!server.isOnThread()) throw new IllegalStateException("ATP API must be called on the Minecraft server thread");
+        if (!server.isOnThread()) throw AtpCode.WRONG_THREAD.state("ATP API must be called on the Minecraft server thread");
     }
     public GraphEditor editor() { requireThread(); return editor; }
     private void checkCapacity(Snapshot graph) {capacity.check(worldName,config,graph);}
@@ -144,15 +145,19 @@ public final class AtpServer implements AutoCloseable {
             case "portal"->s.portals().stream().anyMatch(e->e.id().equals(id));
             default->false;
         };
-        if(!exists && entryCount(s)>=config.maxGraphEntries)throw new IllegalStateException("ATP graph has reached maxGraphEntries");
+        if(!exists && entryCount(s)>=config.maxGraphEntries)throw AtpCode.LIMIT_REACHED.state("ATP graph has reached maxGraphEntries");
     }
     private static long entryCount(Snapshot s){return (long)s.cities().size()+s.roads().size()+s.stations().size()+s.portals().size();}
     public void reload() throws Exception {
         requireThread();var replacement=AtpConfig.load(configFile);
-        if(entryCount(snapshot())>replacement.maxGraphEntries)throw new IllegalArgumentException("maxGraphEntries is smaller than the current graph");
+        if(entryCount(snapshot())>replacement.maxGraphEntries)throw AtpCode.LIMIT_REACHED.invalid("maxGraphEntries is smaller than the current graph");
         boolean detectionChanged=!detectorSettings(config).equals(detectorSettings(replacement));
         capacity.check(worldName,replacement,snapshot());
         config = replacement; engine = null;
+        for (UUID id : pending.keySet()) {
+            var player = server.getPlayerManager().getPlayer(id);
+            if (player != null) failure(player, AtpCode.STALE_GRAPH, "传送配置已更新，本次请求已取消。请等待同步后重试。");
+        }
         pending.clear(); configEpoch++;
         if(detectionChanged){
             Set<String> automatic=new HashSet<>();
@@ -354,7 +359,7 @@ public final class AtpServer implements AutoCloseable {
         pending.entrySet().removeIf(entry -> {
             if (entry.getValue().deadline() >= clock) return false;
             var player = server.getPlayerManager().getPlayer(entry.getKey());
-            if (player != null) message(player,"传送计算已超时，请等待数据同步后重试。");
+            if (player != null) failure(player, AtpCode.TIMEOUT, "传送计算已超时，请等待数据同步后重试。");
             return true;
         });
         if(clock%20==0&&(!store.healthy()||store.persistedRevision()!=snapshot().revision()))store.submit(snapshot(), detectorSettings(config));
@@ -377,8 +382,11 @@ public final class AtpServer implements AutoCloseable {
         delivered.remove(player.getUuid());outgoing.remove(player.getUuid());encoding.remove(player.getUuid());failedSync.remove(player.getUuid());
         queueSync(player,null);
     }
+    static boolean supportsSync(ServerPlayerEntity player) {
+        return player.networkHandler != null && ServerPlayNetworking.canSend(player, Protocol.SNAPSHOT);
+    }
     private void queueSync(ServerPlayerEntity player,Snapshot base) {
-        if(!ServerPlayNetworking.canSend(player,Protocol.SNAPSHOT))return;
+        if(!supportsSync(player))return;
         Snapshot target=snapshot();AtpConfig settings=config();
         var key=new EncodingKey(base==null?-1:base.revision(),target.revision(),configEpoch);
         var bytes=encoded.computeIfAbsent(key,k->CompletableFuture.supplyAsync(()->Protocol.encodeSync(worldName,settings,base,target),syncWorker));
@@ -398,7 +406,7 @@ public final class AtpServer implements AutoCloseable {
             }catch(CompletionException failure){
                 failedSync.put(entry.getKey(),result.stamp());
                 Advanced_teleport.LOGGER.error("Cannot encode ATP graph update",failure.getCause());
-                message(player,"路网同步失败，请联系管理员检查日志。");
+                failure(player, AtpCode.SYNC_ERROR, "路网同步失败，请联系管理员检查日志。");
             }
         }
     }
@@ -450,18 +458,18 @@ public final class AtpServer implements AutoCloseable {
     public void request(ServerCommandSource source,Collection<? extends Entity> targets,Point target,float yaw,float pitch,
                         Consumer<ServerPlayerEntity> afterTeleport)throws CommandSyntaxException {
         ServerPlayerEntity player = source.getPlayerOrThrow();
-        if (targets.size()!=1 || targets.iterator().next()!=player) throw error("普通玩家只能传送自己。");
-        if (!store.healthy()) throw error("ATP 数据保存失败，暂时无法传送，请联系管理员。");
-        if (!ServerPlayNetworking.canSend(player,Protocol.TP_QUERY)||!ServerPlayNetworking.canSend(player,Protocol.SNAPSHOT))
-            throw error("需要安装相同版本的客户端 Advanced Teleport 才能使用受限传送。");
-        if (world(target.dimension()) == null || Math.abs(target.x())>29_999_984 || Math.abs(target.z())>29_999_984) throw error("目标坐标无效。");
-        if (clock-lastRequest.getOrDefault(player.getUuid(),-100L)<10) throw error("请稍候再发送传送请求。");
+        if (targets.size()!=1 || targets.iterator().next()!=player) throw error(AtpCode.DENIED, "普通玩家只能传送自己。");
+        if (!store.healthy()) throw error(AtpCode.STORAGE_ERROR, "ATP 数据保存失败，暂时无法传送，请联系管理员。");
+        if (!supportsSync(player)||!ServerPlayNetworking.canSend(player,Protocol.TP_QUERY))
+            throw error(AtpCode.UNSUPPORTED, "需要安装相同版本的客户端 Advanced Teleport 才能使用受限传送。");
+        if (world(target.dimension()) == null) throw error(AtpCode.INVALID_DIMENSION, "目标维度不可用。");
+        if (Math.abs(target.x())>29_999_984 || Math.abs(target.z())>29_999_984) throw error(AtpCode.INVALID_POINT, "目标坐标无效。");
+        if (clock-lastRequest.getOrDefault(player.getUuid(),-100L)<10) throw error(AtpCode.RATE_LIMITED, "请稍候再发送传送请求。");
         lastRequest.put(player.getUuid(),clock);
         Point start = point(player);
         boolean strict=config.mode.equals("strict");
-        if(!flushRelevantChanges(start,target,strict))throw error("当前路线的修改正在处理，请稍后重试。");
-        Point expected = engine().resolve(start,target,strict).orElseThrow(() -> error(
-                config.mode.equals("strict") ? "严格模式需要靠近已注册站点，且目标必须位于已知路网或城市中。" : "你不在联结区域内，或路网未连接到目标维度。"));
+        if(!flushRelevantChanges(start,target,strict))throw error(AtpCode.ROUTE_BUSY, "当前路线的修改正在处理，请稍后重试。");
+        Point expected = engine().resolve(start,target,strict).orElseThrow(() -> error(routeFailure(start,target,strict)));
         Pending request = new Pending(++nextRequest,snapshot().revision(),configEpoch,clock+config.clientResponseTimeoutTicks,target,expected,
                 net.minecraft.util.math.MathHelper.wrapDegrees(yaw),net.minecraft.util.math.MathHelper.wrapDegrees(pitch),afterTeleport);
         pending.put(player.getUuid(),request);
@@ -471,29 +479,49 @@ public final class AtpServer implements AutoCloseable {
         message(player,"正在核对路网并计算传送位置……");
     }
 
+    private AtpCode routeFailure(Point source, Point target, boolean strict) {
+        if (!engine().hasAccess(source, strict))
+            return strict ? AtpCode.STATION_REQUIRED : AtpCode.OUTSIDE_NETWORK;
+        if (strict && !engine().hasAccess(target, false)) return AtpCode.TARGET_OUTSIDE_NETWORK;
+        return AtpCode.UNREACHABLE;
+    }
+
     public void reply(ServerPlayerEntity player,long id,long revision,Point normal,Point strict) {
         Pending request = pending.get(player.getUuid());
         if (request==null || request.id()!=id) return;
         pending.remove(player.getUuid());
-        if (!enabled() || !store.healthy() || request.configEpoch()!=configEpoch || request.deadline()<clock || revision!=request.revision()) {
-            sync(player);message(player,"路网数据已更新，请同步完成后重试。");return;
+        if (!store.healthy()) {
+            failure(player, AtpCode.STORAGE_ERROR, "ATP 数据保存失败，暂时无法传送，请联系管理员。");return;
+        }
+        if (request.deadline()<clock) {
+            failure(player, AtpCode.TIMEOUT, "传送计算已超时，请等待数据同步后重试。");return;
+        }
+        if (!enabled() || request.configEpoch()!=configEpoch || revision!=request.revision()) {
+            sync(player);failure(player, AtpCode.STALE_GRAPH, "路网数据已更新，请同步完成后重试。");return;
         }
         Point source=point(player);
-        if(!flushRelevantChanges(source,request.target(),config.mode.equals("strict"))){message(player,"当前路线的修改尚未处理完成，请重试。");return;}
+        if(!flushRelevantChanges(source,request.target(),config.mode.equals("strict"))){failure(player, AtpCode.ROUTE_BUSY, "当前路线的修改尚未处理完成，请重试。");return;}
         Point proposal = config.mode.equals("strict") ? strict : normal;
         Point verified = engine().resolve(source,request.target(),config.mode.equals("strict")).orElse(null);
-        if (proposal==null || verified==null || distanceSquared(proposal,verified)>1e-6
-                || distanceSquared(request.expected(),verified)>1e-6) {
-            message(player,"客户端计算与服务端不一致，请重新同步。");sync(player);return;
+        if (verified==null) {
+            failure(player, routeFailure(source, request.target(), config.mode.equals("strict")), null);
+            sync(player);return;
         }
+        if (proposal==null || distanceSquared(proposal,verified)>1e-6
+                || distanceSquared(request.expected(),verified)>1e-6) {
+            failure(player, proposal==null ? AtpCode.NOT_SYNCED : AtpCode.STALE_GRAPH,
+                    "客户端计算与服务端不一致，已请求重新同步，请稍后重试。");sync(player);return;
+        }
+        ServerWorld destination=world(verified.dimension());
+        if(destination==null){failure(player, AtpCode.INVALID_DIMENSION, "目标维度不可用，传送取消。");return;}
         Point landing = config.safeLanding?safeLanding(player,verified,source,config.mode.equals("strict")):verified;
-        if (landing==null) {message(player,"最近的可达位置没有安全落脚点，传送取消。");return;}
-        if(!net.minecraft.world.World.isValid(BlockPos.ofFloored(landing.x(),landing.y(),landing.z()))){message(player,"图中的目标坐标超出世界允许范围。");return;}
+        if (landing==null) {failure(player, AtpCode.NO_SAFE_LANDING, "最近的可达位置没有安全落脚点，传送取消。");return;}
+        if(!net.minecraft.world.World.isValid(BlockPos.ofFloored(landing.x(),landing.y(),landing.z()))){failure(player, AtpCode.INVALID_POINT, "图中的目标坐标超出世界允许范围。");return;}
         // Use vanilla command teleport preparation (wake up, chunk ticket and head rotation).
         // Graph-selected coordinates are absolute, even when the original command was relative.
-        ServerWorld destination=world(landing.dimension());
-        if(destination==null){message(player,"目标维度不可用，传送取消。");return;}
-        if(!player.teleport(destination,landing.x(),landing.y(),landing.z(),Set.of(),request.yaw(),request.pitch()))return;
+        if(!player.teleport(destination,landing.x(),landing.y(),landing.z(),Set.of(),request.yaw(),request.pitch())){
+            failure(player, AtpCode.TELEPORT_FAILED, "未能完成传送，请稍后重试。");return;
+        }
         if(request.afterTeleport()!=null)request.afterTeleport().accept(player);
         if(!player.isFallFlying()) {
             player.setVelocity(player.getVelocity().multiply(1,0,1));
@@ -541,7 +569,13 @@ public final class AtpServer implements AutoCloseable {
         UUID id=player.getUuid();pending.remove(id);outgoing.remove(id);delivered.remove(id);encoding.remove(id);failedSync.remove(id);
         proposalBudgets.remove(id);lastRequest.remove(id);AtpCommands.disconnected(id);
     }
-    private static CommandSyntaxException error(String text){return new SimpleCommandExceptionType(Text.literal("[ATP] "+text)).create();}
+    static CommandSyntaxException error(AtpCode code) { return error(code, null); }
+    static CommandSyntaxException error(AtpCode code, String detail) {
+        return new SimpleCommandExceptionType(Text.literal(detail == null ? code.format() : code.format(detail))).create();
+    }
+    public static void failure(ServerPlayerEntity player, AtpCode code, String detail) {
+        player.sendMessage(Text.literal(detail == null ? code.format() : code.format(detail)), false);
+    }
     public static void message(ServerPlayerEntity player,String text){player.sendMessage(Text.literal("[ATP] "+text),false);}
     @Override public void close() throws Exception {
         SERVERS.remove(server);syncWorker.shutdownNow();

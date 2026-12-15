@@ -78,6 +78,11 @@ public final class GraphEngine {
         return strict?stationComponentsAt(source):componentsAt(source);
     }
 
+    /** Uses the same entry rules as resolve, without searching for a destination. */
+    public boolean hasAccess(Point point, boolean strict) {
+        return !sourceComponents(point, strict).isEmpty();
+    }
+
     private Optional<Point> resolveStrict(Set<Integer> sourceComponents, Point target) {
         Set<Integer> targetComponents=componentsAt(target);
         if (targetComponents.isEmpty()) return Optional.empty();

@@ -7,6 +7,7 @@ import advanced_teleport.network.Protocol;
 import advanced_teleport.network.StationProtocol;
 import advanced_teleport.storage.DataPaths;
 import advanced_teleport.api.AdvancedTeleportApi;
+import advanced_teleport.api.AtpCode;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
@@ -70,10 +71,11 @@ public class Advanced_teleport implements ModInitializer {
 					try {
 						var result=AdvancedTeleportApi.submitStationProposal(player,0,service.snapshot().revision(),
 								proposal.provider(),proposal.station(),null);
-						AtpServer.message(player,result.reason());
+						if(result.accepted()) AtpServer.message(player,result.reason());
+						else AtpServer.failure(player,result.commonCode(),result.reason());
 					} catch(RuntimeException failure) {
 						LOGGER.warn("ATP station provider {} failed",proposal.provider(),failure);
-						AtpServer.message(player,"站点注册失败，请联系管理员。");
+						AtpServer.failure(player,AtpCode.INTERNAL_ERROR,"站点注册失败，请联系管理员。");
 					}
 				});
 			}catch(RuntimeException malformed){LOGGER.debug("Rejected malformed ATP station proposal from {}",player.getUuid());}

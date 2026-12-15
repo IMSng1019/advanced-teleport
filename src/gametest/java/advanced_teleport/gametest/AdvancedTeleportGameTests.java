@@ -1,6 +1,7 @@
 package advanced_teleport.gametest;
 
 import advanced_teleport.api.AdvancedTeleportApi;
+import advanced_teleport.api.AtpCode;
 import advanced_teleport.graph.GraphData.*;
 import advanced_teleport.modid.Advanced_teleport;
 import advanced_teleport.runtime.AtpServer;
@@ -12,6 +13,7 @@ import net.minecraft.block.Blocks;
 import net.minecraft.entity.EntityType;
 import net.minecraft.network.packet.c2s.common.SyncedClientOptions;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.test.GameTest;
@@ -121,7 +123,10 @@ public final class AdvancedTeleportGameTests implements FabricGameTest {
             var before=pig.getPos();
             boolean intercepted=false;
             try { dispatcher.execute(command,ordinary); }
-            catch(CommandSyntaxException expected) { intercepted=expected.getRawMessage().getString().contains("普通玩家只能"); }
+            catch(CommandSyntaxException expected) {
+                String message = expected.getRawMessage().getString();
+                intercepted=message.startsWith("[" + AtpCode.DENIED.id() + "] ") && message.contains("普通玩家只能");
+            }
             context.assertTrue(intercepted,"Ordinary player could teleport another entity through vanilla TP");
             context.assertTrue(pig.getPos().equals(before),"Rejected ordinary command still moved its target");
 
@@ -140,6 +145,49 @@ public final class AdvancedTeleportGameTests implements FabricGameTest {
             player.discard();
         }
         context.complete();
+    }
+
+    @GameTest(templateName = EMPTY_STRUCTURE, tickLimit = 40)
+    public void atpCommandsUseStableCodesAndKeepDraftsOnFailure(TestContext context) throws Exception {
+        var world = context.getWorld();
+        var server = world.getServer();
+        var player = new ServerPlayerEntity(server, world, new GameProfile(UUID.randomUUID(), "ATP_Codes"),
+                SyncedClientOptions.createDefault());
+        var admin = server.getCommandSource().withWorld(world).withEntity(player).withLevel(2);
+        var service = AtpServer.get(server);
+        var mode = service.config().mode;
+        String id = "test:" + UUID.randomUUID();
+        try {
+            expectError(context, admin, "atp city vertex", AtpCode.DRAFT_MISSING);
+            expectError(context, admin, "atp city save", AtpCode.DRAFT_MISSING);
+            expectError(context, admin, "atp city begin auto:reserved", AtpCode.RESERVED_ID);
+            expectError(context, admin, "atp city begin " + "a".repeat(257), AtpCode.INVALID_ID);
+            expectError(context, admin, "atp city remove " + id, AtpCode.NOT_FOUND);
+            expectError(context, admin, "atp mode invalid", AtpCode.INVALID_ARGUMENT);
+            expectError(context, admin, "atp sync", AtpCode.UNSUPPORTED);
+            context.assertTrue(mode.equals(service.config().mode), "An invalid mode changed the configuration");
+            var dispatcher = server.getCommandManager().getDispatcher();
+            dispatcher.execute("atp city begin " + id, admin);
+            expectError(context, admin, "atp city save", AtpCode.INVALID_CITY);
+            context.assertTrue(dispatcher.execute("atp city vertex", admin) == 1, "Failed save discarded the draft");
+            context.assertTrue(service.snapshot().cities().stream().noneMatch(city -> city.id().equals(id)),
+                    "An invalid draft was added to the graph");
+        } finally {
+            service.disconnected(player);
+            player.discard();
+        }
+        context.complete();
+    }
+
+    private static void expectError(TestContext context, ServerCommandSource source, String command, AtpCode code) {
+        try {
+            source.getServer().getCommandManager().getDispatcher().execute(command, source);
+            throw new AssertionError("Command unexpectedly succeeded: " + command);
+        } catch (CommandSyntaxException expected) {
+            String text = expected.getRawMessage().getString();
+            context.assertTrue(text.startsWith("[" + code.id() + "] ") && !text.contains("[ATP]"),
+                    "Unexpected message for " + command + ": " + text);
+        }
     }
 
     @GameTest(templateName = EMPTY_STRUCTURE, tickLimit = 140)

@@ -1,6 +1,7 @@
 package advanced_teleport.graph;
 
 import advanced_teleport.graph.GraphData.*;
+import advanced_teleport.api.AtpCode;
 import advanced_teleport.api.RegistrationBatch;
 import advanced_teleport.api.StationStatus;
 
@@ -9,7 +10,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -30,27 +30,32 @@ public final class GraphEditor {
 
     public GraphEditor(Snapshot initial, GraphSettings settings, Consumer<Snapshot> beforeCommit,
                        BiConsumer<Snapshot, Snapshot> afterCommit) {
-        this.current = Objects.requireNonNull(initial, "initial snapshot");
-        Objects.requireNonNull(settings, "graph settings");
-        this.beforeCommit = Objects.requireNonNull(beforeCommit);
-        this.afterCommit = Objects.requireNonNull(afterCommit);
+        if (initial == null || settings == null || beforeCommit == null || afterCommit == null)
+            throw AtpCode.INVALID_ARGUMENT.missing("Graph editor requires a snapshot, settings and commit callbacks");
+        this.current = initial;
+        this.beforeCommit = beforeCommit;
+        this.afterCommit = afterCommit;
     }
 
     public synchronized Snapshot snapshot() { return current; }
 
     /** Replaces precisely the automatic candidates that the detector could fully examine. */
     public synchronized boolean applyAutomatic(List<Road> observations, Set<String> examinedIds) {
-        Set<String> examined = Set.copyOf(examinedIds);
+        if (observations == null) throw AtpCode.INVALID_ROAD.missing("road observations");
+        Set<String> examined;
+        try { examined = Set.copyOf(examinedIds); }
+        catch (NullPointerException missing) { throw AtpCode.INVALID_ID.missing("examined road IDs"); }
         for (String id : examined) automaticId(id);
         Map<String, Road> incoming = new LinkedHashMap<>();
         for (Road observation : observations) {
+            if (observation == null) throw AtpCode.INVALID_ROAD.missing("road observation");
             automaticId(observation.id());
             if (!examined.contains(observation.id())) {
-                throw new IllegalArgumentException("Road was not examined: " + observation.id());
+                throw AtpCode.INVALID_ROAD.invalid("Road was not examined: " + observation.id());
             }
             Road road = new Road(observation.id(), observation.dimension(), observation.points(), observation.kind(), false);
             if (incoming.putIfAbsent(road.id(), road) != null) {
-                throw new IllegalArgumentException("Duplicate automatic road: " + road.id());
+                throw AtpCode.ID_CONFLICT.invalid("Duplicate automatic road: " + road.id());
             }
         }
         List<Road> roads = new ArrayList<>();
@@ -64,29 +69,34 @@ public final class GraphEditor {
     }
 
     public synchronized void registerCity(City city) {
+        if (city == null) throw AtpCode.INVALID_CITY.missing("city");
         registerBatch(new RegistrationBatch(List.of(city), List.of(), List.of(), List.of()));
     }
 
     public synchronized void registerRoad(Road road) {
+        if (road == null) throw AtpCode.INVALID_ROAD.missing("road");
         registerBatch(new RegistrationBatch(List.of(), List.of(road), List.of(), List.of()));
     }
 
     public synchronized void registerStation(Station station) {
+        if (station == null) throw AtpCode.INVALID_STATION.missing("station");
         registerBatch(new RegistrationBatch(List.of(), List.of(), List.of(station), List.of()));
     }
 
     public synchronized void registerPortal(PortalLink portal) {
+        if (portal == null) throw AtpCode.INVALID_PORTAL.missing("portal");
         registerBatch(new RegistrationBatch(List.of(), List.of(), List.of(), List.of(portal)));
     }
 
     public synchronized void rebindStation(String id, String roadId, Point point) {
         if (current.stations().stream().noneMatch(s -> s.id().equals(id)))
-            throw new IllegalArgumentException("Unknown station: " + id);
+            throw AtpCode.NOT_FOUND.invalid("Unknown station: " + id);
         registerStation(new Station(id, roadId, point, true));
     }
 
     /** Validate new submissions only. Legacy geometry can still load and be removed or repaired. */
     public synchronized boolean registerBatch(RegistrationBatch batch) {
+        if (batch == null) throw AtpCode.INVALID_ARGUMENT.missing("registration batch");
         var cities = merge(current.cities(), batch.cities(), City::id, city -> {
             dimension(city.dimension());
             return city.protectedEntry() ? city : new City(city.id(), city.dimension(), city.vertices(), true);
@@ -95,10 +105,10 @@ public final class GraphEditor {
             dimension(road.dimension());
             List<Point> points = road.points();
             if (Geometry.distanceSquared(points.get(0), points.get(points.size() - 1)) <= 1e-18)
-                throw new IllegalArgumentException("Road must have distinct endpoints: " + road.id());
+                throw AtpCode.INVALID_ROAD.invalid("Road must have distinct endpoints: " + road.id());
             for (int i = 1; i < points.size(); i++) {
                 if (Geometry.distanceSquared(points.get(i - 1), points.get(i)) <= 1e-18)
-                    throw new IllegalArgumentException("Zero-length road segment: " + road.id());
+                    throw AtpCode.INVALID_ROAD.invalid("Zero-length road segment: " + road.id());
             }
             return road.protectedEntry() ? road : new Road(road.id(), road.dimension(), points, road.kind(), true);
         });
@@ -114,8 +124,11 @@ public final class GraphEditor {
             dimension(station.position().dimension());
             Road road = batch.stations().size() > 1 ? index.get(station.roadId())
                     : roads.stream().filter(r -> r.id().equals(station.roadId())).findFirst().orElse(null);
+            if (road == null) throw AtpCode.ROAD_NOT_FOUND.invalid("Unknown station road: " + station.roadId());
+            if (!road.dimension().equals(station.position().dimension()))
+                throw AtpCode.INVALID_DIMENSION.invalid("Station and road dimensions differ: " + station.id());
             if (StationStatus.of(station, road) != StationStatus.ACTIVE)
-                throw new IllegalArgumentException("Station must lie on its registered road (within 0.1 block): " + station.id());
+                throw AtpCode.INVALID_STATION.invalid("Station must lie on its registered road (within 0.1 block): " + station.id());
             return new Station(station.id(), station.roadId(), station.position(), true);
         });
         return commit(cities, roads, stations, portals);
@@ -128,7 +141,7 @@ public final class GraphEditor {
             String key = id.apply(entry);
             apiId(key);
             if (updates.putIfAbsent(key, protect.apply(entry)) != null)
-                throw new IllegalArgumentException("Duplicate graph ID in batch: " + key);
+                throw AtpCode.ID_CONFLICT.invalid("Duplicate graph ID in batch: " + key);
         }
         List<T> merged = new ArrayList<>(previous.size() + submitted.size());
         for (T entry : previous) {
@@ -140,11 +153,12 @@ public final class GraphEditor {
     }
 
     private static void dimension(String id) {
-        if (!DIMENSION.matcher(id).matches()) throw new IllegalArgumentException("Invalid dimension ID: " + id);
+        if (!DIMENSION.matcher(id).matches()) throw AtpCode.INVALID_DIMENSION.invalid("Invalid dimension ID: " + id);
     }
 
     /** Records a paired portal observed during actual travel, without granting API protection. */
     public synchronized boolean putAutoPortal(PortalLink portal) {
+        if (portal == null) throw AtpCode.INVALID_PORTAL.missing("portal");
         automaticId(portal.id());
         if (current.portals().stream().anyMatch(old -> old.id().equals(portal.id()) && old.protectedEntry())) return false;
         PortalLink automatic = new PortalLink(portal.id(), portal.first(), portal.second(), false, portal.firstExtent(), portal.secondExtent());
@@ -152,6 +166,7 @@ public final class GraphEditor {
     }
 
     public synchronized boolean removeAutoPortal(String id) {
+        if (id == null) throw AtpCode.INVALID_ID.missing("portal id");
         if (!id.startsWith("auto:")) return false;
         List<PortalLink> portals = current.portals().stream()
                 .filter(portal -> !portal.id().equals(id) || portal.protectedEntry()).toList();
@@ -160,7 +175,9 @@ public final class GraphEditor {
 
     /** Explicit owner/admin removal may remove protected entries. */
     public synchronized boolean remove(String type, String id) {
-        Objects.requireNonNull(id, "entry id");
+        if (id == null) throw AtpCode.INVALID_ID.missing("entry id");
+        if (id.isBlank() || id.length()>256) throw AtpCode.INVALID_ID.invalid("Invalid entry id");
+        if (type == null) throw AtpCode.INVALID_ARGUMENT.missing("entry type");
         return switch (type) {
             case "city" -> commit(without(current.cities(), id, City::id), current.roads(), current.stations(), current.portals());
             case "road" -> {
@@ -169,14 +186,14 @@ public final class GraphEditor {
             }
             case "station" -> commit(current.cities(), current.roads(), without(current.stations(), id, Station::id), current.portals());
             case "portal" -> commit(current.cities(), current.roads(), current.stations(), without(current.portals(), id, PortalLink::id));
-            default -> throw new IllegalArgumentException("Unknown graph entry type: " + type);
+            default -> throw AtpCode.INVALID_ARGUMENT.invalid("Unknown graph entry type: " + type);
         };
     }
 
     private boolean commit(List<City> cities, List<Road> roads, List<Station> stations, List<PortalLink> portals) {
         if (current.cities().equals(cities) && current.roads().equals(roads)
                 && current.stations().equals(stations) && current.portals().equals(portals)) return false;
-        if (committing) throw new IllegalStateException("Do not mutate the graph inside a graph listener");
+        if (committing) throw AtpCode.REENTRANT_WRITE.state("Do not mutate the graph inside a graph listener");
         Snapshot previous = current;
         Snapshot next = new Snapshot(Math.addExact(previous.revision(), 1), cities, roads, stations, portals);
         committing = true;
@@ -214,10 +231,10 @@ public final class GraphEditor {
     }
 
     private static void apiId(String id) {
-        if (id.startsWith("auto:")) throw new IllegalArgumentException("The auto: namespace is reserved for detected infrastructure");
+        if (id.startsWith("auto:")) throw AtpCode.RESERVED_ID.invalid("The auto: namespace is reserved for detected infrastructure");
     }
 
     private static void automaticId(String id) {
-        if (!id.startsWith("auto:")) throw new IllegalArgumentException("Automatic graph entries require an auto: id");
+        if (!id.startsWith("auto:")) throw AtpCode.INVALID_ID.invalid("Automatic graph entries require an auto: id");
     }
 }
