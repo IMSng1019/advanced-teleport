@@ -19,8 +19,8 @@ import static net.minecraft.server.command.CommandManager.*;
 public final class AtpCommands {
     private record Draft(String id,String dimension,List<Point> vertices) {}
     private static final Map<UUID,Draft> DRAFTS=new HashMap<>();
-    @FunctionalInterface private interface Action {int run() throws Exception;}
-    private static int checked(Action action)throws CommandSyntaxException{
+    @FunctionalInterface interface Action {int run() throws Exception;}
+    static int checked(Action action)throws CommandSyntaxException{
         try {
             return action.run();
         } catch (CommandSyntaxException e) {
@@ -35,8 +35,8 @@ public final class AtpCommands {
             throw error(code);
         }
     }
-    private static AtpServer service(ServerCommandSource source){var service=AtpServer.get(source.getServer());if(service==null)throw AtpCode.NOT_READY.state("ATP 尚未加载");return service;}
-    private static int feedback(ServerCommandSource source,String text){source.sendFeedback(()->Text.literal("[ATP] "+text),false);return 1;}
+    static AtpServer service(ServerCommandSource source){var service=AtpServer.get(source.getServer());if(service==null)throw AtpCode.NOT_READY.state("ATP 尚未加载");return service;}
+    static int feedback(ServerCommandSource source,String text){source.sendFeedback(()->Text.literal("[ATP] "+text),false);return 1;}
     public static void register(CommandDispatcher<ServerCommandSource> dispatcher) {
         var root=literal("atp")
             .then(literal("status").executes(c->checked(()->{
@@ -101,6 +101,7 @@ public final class AtpCommands {
             return feedback(c.getSource(),"城市已删除。");
         }))));
         city.then(literal("list").executes(c->checked(()->feedback(c.getSource(),String.join(", ",service(c.getSource()).snapshot().cities().stream().map(City::id).toList())))));
+        NetworkCommands.register(root);
         root.then(city);dispatcher.register(root);
     }
     public static void disconnected(UUID player){DRAFTS.remove(player);}

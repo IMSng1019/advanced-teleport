@@ -13,6 +13,38 @@ import static org.junit.jupiter.api.Assertions.*;
 class AsyncGraphStoreTest {
     @TempDir Path temporary;
 
+    @Test void onlineBackupContainsPendingWritesAndStaysIndependent() throws Exception {
+        Path database = temporary.resolve("live.sqlite");
+        DetectorSettings settings = DetectorSettings.defaults();
+        Path copy;
+        try (var store = new AsyncGraphStore(database, settings)) {
+            var result = store.maintain(example(), settings, true).get(10, java.util.concurrent.TimeUnit.SECONDS);
+            copy = result.backup();
+            assertEquals(1, result.revision());
+            assertEquals(temporary.resolve("backups"), copy.getParent());
+            assertTrue(copy.getFileName().toString().endsWith(".sqlite"));
+            assertThrows(IllegalArgumentException.class, () -> store.maintain(Snapshot.empty(), settings, true));
+            assertNull(store.maintain(example(), settings, false).get().backup());
+            store.submit(new Snapshot(2, List.of(), List.of(), List.of(), List.of()), settings);
+        }
+        try (var store = new AsyncGraphStore(copy, settings)) {
+            assertEquals(example(), store.initial());
+        }
+    }
+
+    @Test void checkDetectsOrphanedGeometryWithoutReplacingTheLiveFile() throws Exception {
+        Path database = temporary.resolve("broken.sqlite");
+        try (var store = new AsyncGraphStore(database);
+             var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+             var stmt = connection.createStatement()) {
+            stmt.execute("PRAGMA foreign_keys=OFF");
+            stmt.execute("INSERT INTO road_points VALUES ('unknown', 0, 1, 2, 3)");
+            var error = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> store.maintain(Snapshot.empty(), null, false).get());
+            assertTrue(error.getCause().getMessage().contains("foreign key"));
+        }
+    }
+
     private Snapshot example() {
         String dimension = "minecraft:overworld";
         Point start = new Point(dimension, 0.5, 64, 1.5);
@@ -52,6 +84,30 @@ class AsyncGraphStoreTest {
         try (var store = new AsyncGraphStore(database, DetectorSettings.defaults())) {
             assertEquals(List.of(example().roads().get(1)), store.initial().roads());
             assertEquals(example().stations(), store.initial().stations());
+        }
+    }
+
+    @Test void upgradingRailContinuityRuleRetiresOnlyAutomaticRails() throws Exception {
+        var settings = DetectorSettings.defaults();
+        var old = example();
+        Road ice = old.roads().get(0);
+        Road rail = new Road("auto:rail:minecraft:overworld:0:64:0:1:0", ice.dimension(),
+                ice.points(), RoadKind.RAIL, false);
+        Road protectedRail = new Road("api:rail", rail.dimension(), rail.points(), RoadKind.RAIL, true);
+        Station orphan = new Station("mod:old", rail.id(), rail.points().get(0), true);
+        Snapshot input = new Snapshot(17, List.of(), List.of(ice, rail, protectedRail), List.of(orphan), List.of());
+        Path file = temporary.resolve("old-rail.sqlite");
+        try (var store = new GraphStore(file)) {
+            store.save(input, "detector-v1/" + settings);
+        }
+        try (var store = new AsyncGraphStore(file, settings)) {
+            assertEquals(List.of(ice, protectedRail), store.initial().roads());
+            assertEquals(input.stations(), store.initial().stations());
+            assertEquals(18, store.initial().revision());
+            store.submit(store.initial(), settings);
+        }
+        try (var store = new AsyncGraphStore(file, settings)) {
+            assertEquals(18, store.initial().revision());
         }
     }
 

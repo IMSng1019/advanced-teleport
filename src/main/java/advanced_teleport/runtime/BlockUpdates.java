@@ -23,7 +23,7 @@ public final class BlockUpdates {
         }
     }
 
-    private static boolean infrastructure(BlockState state) {
+    static boolean infrastructure(BlockState state) {
         return state.getBlock() instanceof AbstractRailBlock || state.isOf(Blocks.BLUE_ICE)
                 || state.isOf(Blocks.NETHER_PORTAL) || state.isOf(Blocks.END_PORTAL);
     }

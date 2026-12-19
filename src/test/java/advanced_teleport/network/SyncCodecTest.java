@@ -30,6 +30,19 @@ class SyncCodecTest {
         for(var road:roads)budget.check("world",config,new Snapshot(1,List.of(),List.of(road),List.of(),List.of()));
         assertThrows(SyncCapacity.Exceeded.class,()->budget.check("world",config,new Snapshot(2,List.of(),roads,List.of(),List.of())));
     }
+
+    @Test void replacingGeometryUnderTheSameIdRecomputesCapacityAfterAReorder() {
+        var config = new AtpConfig();
+        var budget = new SyncCapacity(4096);
+        var points = IntStream.range(0, 100).mapToObj(i -> new Point("minecraft:overworld", i, 64, 0)).toList();
+        var a = new Road("a", "minecraft:overworld", points.subList(0, 2), RoadKind.API, true);
+        var b = new Road("b", "minecraft:overworld", points.subList(1, 3), RoadKind.API, true);
+        var longB = new Road("b", "minecraft:overworld", points, RoadKind.API, true);
+        budget.check("world", config, new Snapshot(1, List.of(), List.of(a, b), List.of(), List.of()));
+        budget.check("world", config, new Snapshot(2, List.of(), List.of(b, a), List.of(), List.of()));
+        assertThrows(SyncCapacity.Exceeded.class, () -> budget.check("world", config,
+                new Snapshot(3, List.of(), List.of(longB, a), List.of(), List.of())));
+    }
     @Test void fullAndDeltaRoundTripWithoutUnchangedGeometry() {
         var roads=IntStream.range(0,1000).mapToObj(i->new Road("road"+i,"minecraft:overworld",List.of(
                 new Point("minecraft:overworld",i,64,0),new Point("minecraft:overworld",i+1,64,0)),RoadKind.API,true)).toList();

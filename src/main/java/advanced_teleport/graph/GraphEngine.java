@@ -4,18 +4,22 @@ import advanced_teleport.graph.GraphData.*;
 import java.awt.geom.Area;
 import java.awt.geom.Path2D;
 import java.util.*;
+import java.util.function.IntConsumer;
+import java.util.function.Predicate;
+import advanced_teleport.graph.RoadSpatialIndex.Bounds;
 
 /** A snapshot-derived graph. Overlapping cities share a component but keep their own boundaries. */
 public final class GraphEngine {
     private static final double EPS = 1e-9;
     private final Snapshot snapshot;
     private final GraphSettings settings;
-    private final Map<String,Integer> roadIndices = new HashMap<>();
+    private final RoadSpatialIndex roads;
+    private int initializedRoadCount;
     private final List<Station> validStations;
     private final UnionFind components;
     private final Bounds[] cityBounds;
     private final Bounds[] roadBounds;
-    private final Map<String,PortalAttachment> portalAttachments=new HashMap<>();
+    private final Map<String,PortalAttachment> portalAttachments;
     private static final Comparator<Station> STATION_ORDER=Comparator
             .comparing((Station station)->station.position().dimension())
             .thenComparingDouble(station->station.position().x())
@@ -23,17 +27,117 @@ public final class GraphEngine {
             .thenComparingDouble(station->station.position().z()).thenComparing(Station::id);
 
     public GraphEngine(Snapshot snapshot, GraphSettings settings) {
-        this.snapshot=Objects.requireNonNull(snapshot);
-        this.settings=Objects.requireNonNull(settings);
-        components=new UnionFind(snapshot.cities().size()+snapshot.roads().size());
-        cityBounds=snapshot.cities().stream().map(c -> Bounds.of(c.vertices())).toArray(Bounds[]::new);
-        roadBounds=snapshot.roads().stream().map(r -> Bounds.of(r.points())).toArray(Bounds[]::new);
-        for (int i=0;i<snapshot.roads().size();i++) roadIndices.put(snapshot.roads().get(i).id(),i);
-        connectCities();
-        RoadIndex index=connectRoads();
-        connectPortals(index);
-        validStations=snapshot.stations().stream().filter(this::isStationOnRoad)
+        this(snapshot, settings, null);
+    }
+
+    /** Retains proven links only when their geometry and the connection rules still match. */
+    public GraphEngine updated(Snapshot snapshot, GraphSettings settings) {
+        return new GraphEngine(snapshot, settings, this.settings.equals(settings) ? this : null);
+    }
+
+    private GraphEngine(Snapshot snapshot, GraphSettings settings, GraphEngine previous) {
+        this.snapshot = Objects.requireNonNull(snapshot);
+        this.settings = Objects.requireNonNull(settings);
+        roads = RoadSpatialIndex.of(snapshot);
+        roadBounds = roads.bounds();
+        if (previous != null && snapshot.cities().equals(previous.snapshot.cities())
+                && snapshot.portals().equals(previous.snapshot.portals())) {
+            cityBounds = previous.cityBounds;
+        } else {
+            previous = null;
+            cityBounds = snapshot.cities().stream().map(c -> Bounds.of(c.vertices())).toArray(Bounds[]::new);
+        }
+        if (previous != null && previous.roads == roads) {
+            components = previous.components;
+            portalAttachments = previous.portalAttachments;
+        } else {
+            components = new UnionFind(snapshot.cities().size() + roads.size());
+            portalAttachments = new HashMap<>();
+            BitSet check = changedRoads(previous);
+            initializedRoadCount = check.cardinality();
+            connectCities();
+            connectRoads(check);
+            connectPortals();
+        }
+        validStations = snapshot.stations().stream().filter(this::isStationOnRoad)
                 .sorted(STATION_ORDER).toList();
+    }
+
+    /** Number of roads for which this build performed a fresh road-to-road proximity search. */
+    public int initializedRoadCount() { return initializedRoadCount; }
+
+    private BitSet changedRoads(GraphEngine previous) {
+        BitSet check = new BitSet(roads.size());
+        check.set(0, roads.size());
+        if (previous == null) return check;
+
+        int[] remap = new int[previous.components.parent.length];
+        for (int i = 0; i < cityBounds.length; i++) remap[i] = i;
+        for (int r = 0; r < previous.roads.size(); r++) {
+            Road old = previous.roads.get(r);
+            Integer next = roads.position(old.id());
+            remap[roadNode(r)] = next != null && old.equals(roads.get(next)) ? roadNode(next) : -1;
+        }
+        // The previous spanning forest is a proof of connectivity for every surviving edge.
+        // Losing a vertex may split a tree. Recheck all but its largest surviving piece: any
+        // missing alternative edge has an endpoint in a smaller piece or on a changed road.
+        UnionFind old = previous.components;
+        for (int i = 0; i < old.edges; i++) {
+            int a = remap[old.neighbor[2 * i + 1]], b = remap[old.neighbor[2 * i]];
+            if (a >= 0 && b >= 0) components.union(a, b, old.portal[i]);
+        }
+        int[] largest = new int[remap.length];
+        Arrays.fill(largest, -1);
+        for (int i = 0; i < remap.length; i++) {
+            if (remap[i] < 0) continue;
+            int root = old.find(i), part = components.find(remap[i]);
+            if (largest[root] < 0 || components.size[part] > components.size[largest[root]]) largest[root] = part;
+        }
+        for (int i = cityBounds.length; i < remap.length; i++) {
+            if (remap[i] >= 0 && largest[old.find(i)] == components.find(remap[i]))
+                check.clear(remap[i] - cityBounds.length);
+        }
+        return check;
+    }
+
+    /** A geometry-only projection with the requested departure rules. */
+    public Optional<Point> closestReachable(Point source, boolean strict, Point target) {
+        return closestInComponents(target, sourceComponents(source, strict));
+    }
+
+    public boolean sameNetwork(Point source, boolean strict, Point target) {
+        return !Collections.disjoint(sourceComponents(source, strict), componentsAt(target));
+    }
+
+    public List<Station> activeStations() { return validStations; }
+
+    public List<Station> reachableStations(Point source, boolean strict) {
+        Set<Integer> roots = sourceComponents(source, strict);
+        return validStations.stream().filter(s -> roots.contains(roadComponent(roads.position(s.roadId())))).toList();
+    }
+
+    public boolean reachableStation(Point source, boolean strict, Station station) {
+        return validStations.contains(station) && reachableRoad(source, strict, roads.byId(station.roadId()));
+    }
+
+    public boolean reachableRoad(Point source, boolean strict, Road road) {
+        return reachableRoadFilter(source, strict).test(road);
+    }
+
+    public Predicate<Road> reachableRoadFilter(Point source, boolean strict) {
+        Set<Integer> roots = sourceComponents(source, strict);
+        return road -> {
+            Integer index = roads.position(road.id());
+            return index != null && road.equals(roads.get(index)) && roots.contains(roadComponent(index));
+        };
+    }
+
+    /** Reuses the snapshot's grid for dirty edits instead of indexing the entire reachable graph per TP. */
+    public Predicate<Point> nearReachableRoads(Point source, boolean strict, double radius) {
+        Set<Integer> roots = sourceComponents(source, strict);
+        return p -> !roots.isEmpty() && roads.any(p.dimension(), p.x() - radius, p.z() - radius,
+                p.x() + radius, p.z() + radius, i -> roots.contains(roadComponent(i))
+                && Geometry.distanceToRoadSquared(p, roads.get(i)) <= radius * radius);
     }
 
     public Optional<Point> resolve(Point source, Point target, boolean strict) {
@@ -47,7 +151,7 @@ public final class GraphEngine {
 
     /** API and network adapters must call this before accepting a station. */
     public boolean isStationOnRoad(Station station) {
-        Integer index=roadIndices.get(station.roadId());
+        Integer index=roads.position(station.roadId());
         return index != null && Geometry.distanceToRoadSquared(station.position(),snapshot.roads().get(index)) <= .01+EPS;
     }
 
@@ -90,11 +194,11 @@ public final class GraphEngine {
         double bestRegionDistance=Double.POSITIVE_INFINITY,bestTargetDistance=Double.POSITIVE_INFINITY;
         Map<Integer,PortalDistances> routes=new HashMap<>();
         for (Station station:validStations) {
-            int component=roadComponent(roadIndices.get(station.roadId()));
+            int component=roadComponent(roads.position(station.roadId()));
             if (!sourceComponents.contains(component)) continue;
             // Euclidean distance is meaningful only within one dimension. Portal links can make
             // target-component geometry available in the station's dimension; otherwise exclude it.
-            Optional<Point> nearest=targetComponents.contains(roadComponent(roadIndices.get(station.roadId())))
+            Optional<Point> nearest=targetComponents.contains(roadComponent(roads.position(station.roadId())))
                     ? Optional.of(station.position()) : closestInComponents(station.position(),targetComponents);
             if (nearest.isEmpty()) continue;
             double regionDistance=Geometry.distanceSquared(station.position(),nearest.get());
@@ -141,12 +245,17 @@ public final class GraphEngine {
         for (int i=0;i<snapshot.cities().size();i++)
             if (cityBounds[i].containsXZ(point) && Geometry.contains(snapshot.cities().get(i),point))
                 result.add(components.find(i));
-        double distance=settings.roadAccessDistance();
-        for (int i=0;i<snapshot.roads().size();i++)
-            if (roadBounds[i].near(point,distance) &&
-                    Geometry.distanceToRoadSquared(point,snapshot.roads().get(i))<=distance*distance+EPS)
-                result.add(roadComponent(i));
+        nearbyRoads(point, settings.roadAccessDistance(), i -> result.add(roadComponent(i)));
         return result;
+    }
+
+    private void nearbyRoads(Point p, double distance, IntConsumer action) {
+        roads.any(p.dimension(), p.x() - distance, p.z() - distance, p.x() + distance, p.z() + distance, i -> {
+            Bounds b = roadBounds[i];
+            if (p.y() >= b.minY() - distance && p.y() <= b.maxY() + distance
+                    && Geometry.distanceToRoadSquared(p, roads.get(i)) <= distance * distance + EPS) action.accept(i);
+            return false;
+        });
     }
 
     private Set<Integer> stationComponentsAt(Point source) {
@@ -154,7 +263,7 @@ public final class GraphEngine {
         double distance=settings.stationAccessDistance();
         for (Station station:validStations)
             if (Geometry.distanceSquared(source,station.position())<=distance*distance+EPS)
-                result.add(roadComponent(roadIndices.get(station.roadId())));
+                result.add(roadComponent(roads.position(station.roadId())));
         return result;
     }
 
@@ -162,11 +271,13 @@ public final class GraphEngine {
         connectOverlappingCities();
         for (int c=0;c<snapshot.cities().size();c++) {
             City city=snapshot.cities().get(c);
-            for (int r=0;r<snapshot.roads().size();r++) {
-                Road road=snapshot.roads().get(r);
-                if (city.dimension().equals(road.dimension()) && cityBounds[c].intersectsXZ(roadBounds[r]) &&
-                        Geometry.roadIntersectsCity(road,city)) components.union(c,roadNode(r));
-            }
+            Bounds b = cityBounds[c];
+            int node = c;
+            roads.any(city.dimension(), b.minX(), b.minZ(), b.maxX(), b.maxZ(), r -> {
+                if (components.find(node) != roadComponent(r) && Geometry.roadIntersectsCity(roads.get(r), city))
+                    components.union(node, roadNode(r));
+                return false;
+            });
         }
     }
 
@@ -205,44 +316,96 @@ public final class GraphEngine {
         return new Area(polygon);
     }
 
-    private RoadIndex connectRoads() {
-        double distance=settings.roadConnectionDistance();
-        RoadIndex index=new RoadIndex(Math.max(16,Math.min(1024,distance*2+1)));
-        for (int r=0;r<snapshot.roads().size();r++) {
-            Road road=snapshot.roads().get(r);
-            for (int i=1;i<road.points().size();i++) {
-                Segment segment=new Segment(r,road.points().get(i-1),road.points().get(i));
-                for (Segment other:index.query(segment.bounds().expanded(distance),road.dimension())) {
-                    if (components.find(roadNode(r))==components.find(roadNode(other.road()))) continue;
-                    if (segment.bounds().expanded(distance).intersects(other.bounds()) &&
-                            Geometry.segmentDistanceSquared(segment.a(),segment.b(),other.a(),other.b())<=distance*distance+EPS)
-                        components.union(roadNode(r),roadNode(other.road()));
-                }
-                index.add(segment);
-            }
+    private void connectRoads(BitSet check) {
+        double d = settings.roadConnectionDistance();
+        Map<Integer, SegmentRange> polylines = new HashMap<>();
+        for (int r = check.nextSetBit(0); r >= 0; r = check.nextSetBit(r + 1)) {
+            int index = r;
+            Road road = roads.get(r);
+            Bounds b = roadBounds[r];
+            roads.any(road.dimension(), b.minX() - d, b.minZ() - d, b.maxX() + d, b.maxZ() + d, other -> {
+                if ((other >= index && check.get(other)) || roadComponent(index) == roadComponent(other)) return false;
+                Bounds o = roadBounds[other];
+                if (b.minY() - d <= o.maxY() && b.maxY() + d >= o.minY()
+                        && roadsTouch(index, other, d, polylines))
+                    components.union(roadNode(index), roadNode(other));
+                return false;
+            });
         }
-        return index;
     }
 
-    private void connectPortals(RoadIndex index) {
-        double distance=settings.portalConnectionDistance();
-        for (PortalLink portal:snapshot.portals()) {
-            int firstNode=-1;
-            var firstRoads=new HashSet<Integer>();var secondRoads=new HashSet<Integer>();
-            List<Surface> surfaces=List.of(new Surface(portal.first(),portal.firstExtent()),new Surface(portal.second(),portal.secondExtent()));
-            for (int endpoint=0;endpoint<2;endpoint++) {
-                Surface surface=surfaces.get(endpoint);
-                Set<Integer> attachment=endpoint==0?firstRoads:secondRoads;
-                for (Segment segment:index.query(Bounds.of(List.of(surface.anchor(),surface.extent())).expanded(distance),surface.anchor().dimension())) {
-                    if (Geometry.segmentRectangleDistanceSquared(segment.a(),segment.b(),surface.anchor(),surface.extent())>distance*distance+EPS) continue;
-                    int node=roadNode(segment.road());
-                    attachment.add(node);
-                    if (firstNode<0) firstNode=node;
-                    else components.union(firstNode,node);
-                }
+    private boolean roadsTouch(int left, int right, double distance, Map<Integer, SegmentRange> cache) {
+        List<Point> a = roads.get(left).points(), b = roads.get(right).points();
+        if (a.size() > 32 || b.size() > 32)
+            return cache.computeIfAbsent(left, i -> new SegmentRange(a, 0, a.size() - 1))
+                    .touches(cache.computeIfAbsent(right, i -> new SegmentRange(b, 0, b.size() - 1)), distance);
+        double squared = distance * distance;
+        for (int i = 1; i < a.size(); i++) for (int j = 1; j < b.size(); j++)
+            if (Geometry.segmentDistanceSquared(a.get(i-1), a.get(i), b.get(j-1), b.get(j)) <= squared + EPS)
+                return true;
+        return false;
+    }
+
+    /** Long registered polylines can overlap in X/Z while their segments stay far apart.
+     * Split consecutive segments for pruning; ordinary one-block roads use the direct check. */
+    private static final class SegmentRange {
+        private final List<Point> points;
+        private final Bounds bounds;
+        private final SegmentRange left, right;
+
+        SegmentRange(List<Point> all, int from, int to) {
+            points = all.subList(from, to + 1);
+            bounds = Bounds.of(points);
+            if (to - from <= 8) {
+                left = right = null;
+            } else {
+                int mid = (from + to) >>> 1;
+                left = new SegmentRange(all, from, mid);
+                right = new SegmentRange(all, mid, to);
             }
-            portalAttachments.put(portal.id(),new PortalAttachment(Set.copyOf(firstRoads),Set.copyOf(secondRoads)));
         }
+
+        boolean touches(SegmentRange other, double d) {
+            Bounds b = other.bounds;
+            if (!bounds.intersectsXZ(b.minX() - d, b.minZ() - d, b.maxX() + d, b.maxZ() + d)
+                    || bounds.minY() > b.maxY() + d || bounds.maxY() < b.minY() - d) return false;
+            if (points.size() < other.points.size()) return other.touches(this, d);
+            if (left != null) return left.touches(other, d) || right.touches(other, d);
+            for (int i = 1; i < points.size(); i++) for (int j = 1; j < other.points.size(); j++)
+                if (Geometry.segmentDistanceSquared(points.get(i - 1), points.get(i),
+                        other.points.get(j - 1), other.points.get(j)) <= d * d + EPS) return true;
+            return false;
+        }
+    }
+
+    private void connectPortals() {
+        double d = settings.portalConnectionDistance();
+        for (PortalLink portal : snapshot.portals()) {
+            var firstRoads = new LinkedHashSet<Integer>();
+            var secondRoads = new LinkedHashSet<Integer>();
+            attach(portal.first(), portal.firstExtent(), d, firstRoads);
+            attach(portal.second(), portal.secondExtent(), d, secondRoads);
+            PortalAttachment attachment = new PortalAttachment(firstRoads, secondRoads);
+            int first = -1;
+            for (int node : attachment.roadNodes()) {
+                if (first < 0) first = node;
+                else components.union(first, node, portal.id());
+            }
+            portalAttachments.put(portal.id(), attachment);
+        }
+    }
+
+    private void attach(Point a, Point b, double d, Set<Integer> result) {
+        roads.any(a.dimension(), Math.min(a.x(), b.x()) - d, Math.min(a.z(), b.z()) - d,
+                Math.max(a.x(), b.x()) + d, Math.max(a.z(), b.z()) + d, index -> {
+            List<Point> points = roads.get(index).points();
+            for (int i = 1; i < points.size(); i++)
+                if (Geometry.segmentRectangleDistanceSquared(points.get(i - 1), points.get(i), a, b) <= d * d + EPS) {
+                    result.add(roadNode(index));
+                    break;
+                }
+            return false;
+        });
     }
 
     private record PortalAttachment(Set<Integer> first,Set<Integer> second) {
@@ -308,65 +471,117 @@ public final class GraphEngine {
     private int roadNode(int index) { return snapshot.cities().size()+index; }
     private int roadComponent(int index) { return components.find(roadNode(index)); }
 
+    /** A witness in the spanning forest, not a shortest-path or mileage estimate. */
+    public record RouteStep(String cityId, RoadKind roadKind, String portalId, int count) {}
+
+    public List<RouteStep> route(Point source, boolean strict, Point landing) {
+        List<Integer> starts = entryNodes(source, strict, false);
+        List<Integer> ends = entryNodes(landing, strict, true);
+        for (int end : ends) for (int start : starts) {
+            if (components.find(start) != components.find(end)) continue;
+            List<RouteStep> result = new ArrayList<>();
+            for (int edge : components.path(start, end)) {
+                append(result, components.neighbor[edge ^ 1]);
+                String portal = components.portal[edge >> 1];
+                if (portal != null) result.add(new RouteStep(null, null, portal, 1));
+            }
+            append(result, end);
+            return List.copyOf(result);
+        }
+        return List.of();
+    }
+
+    private List<Integer> entryNodes(Point point, boolean strict, boolean landing) {
+        List<Integer> result = new ArrayList<>();
+        if (strict) {
+            double d = landing ? 0 : settings.stationAccessDistance();
+            for (Station station : validStations)
+                if (Geometry.distanceSquared(point, station.position()) <= d * d + EPS)
+                    result.add(roadNode(roads.position(station.roadId())));
+        } else {
+            for (int i = 0; i < cityBounds.length; i++) {
+                if (cityBounds[i].containsXZ(point) && Geometry.contains(snapshot.cities().get(i), point)) result.add(i);
+            }
+            double d = landing ? Math.sqrt(EPS) : settings.roadAccessDistance();
+            nearbyRoads(point, d, i -> result.add(roadNode(i)));
+        }
+        return result;
+    }
+
+    private void append(List<RouteStep> result, int node) {
+        if (node < cityBounds.length) {
+            result.add(new RouteStep(snapshot.cities().get(node).id(), null, null, 1));
+        } else {
+            RoadKind kind = roads.get(node - cityBounds.length).kind();
+            int count = 1;
+            if (!result.isEmpty() && result.get(result.size() - 1).roadKind() == kind)
+                count += result.remove(result.size() - 1).count();
+            result.add(new RouteStep(null, kind, null, count));
+        }
+    }
+
     private static final class UnionFind {
-        private final int[] parent, rank;
-        UnionFind(int size) { parent=new int[size];rank=new int[size];for(int i=0;i<size;i++)parent[i]=i; }
-        int find(int node) { while(node!=parent[node]) {parent[node]=parent[parent[node]];node=parent[node];}return node; }
-        void union(int a,int b) { a=find(a);b=find(b);if(a==b)return;if(rank[a]<rank[b])parent[a]=b;else {parent[b]=a;if(rank[a]==rank[b])rank[a]++;} }
-    }
+        private final int[] parent, size, neighbor, head, next;
+        private final String[] portal;
+        private int edges;
 
-    private record Bounds(double minX,double minY,double minZ,double maxX,double maxY,double maxZ) {
-        static Bounds at(Point p) { return new Bounds(p.x(),p.y(),p.z(),p.x(),p.y(),p.z()); }
-        static Bounds of(List<Point> points) {
-            double ax=Double.POSITIVE_INFINITY,ay=ax,az=ax,bx=Double.NEGATIVE_INFINITY,by=bx,bz=bx;
-            for(Point p:points) {ax=Math.min(ax,p.x());ay=Math.min(ay,p.y());az=Math.min(az,p.z());bx=Math.max(bx,p.x());by=Math.max(by,p.y());bz=Math.max(bz,p.z());}
-            return new Bounds(ax,ay,az,bx,by,bz);
+        UnionFind(int count) {
+            parent = new int[count];
+            size = new int[count];
+            head = new int[count];
+            neighbor = new int[2 * count];
+            next = new int[2 * count];
+            portal = new String[count];
+            Arrays.fill(head, -1);
+            Arrays.fill(size, 1);
+            for (int i = 0; i < count; i++) parent[i] = i;
         }
-        Bounds expanded(double d) {return new Bounds(minX-d,minY-d,minZ-d,maxX+d,maxY+d,maxZ+d);}
-        boolean intersects(Bounds b) {return intersectsXZ(b)&&minY<=b.maxY&&maxY>=b.minY;}
-        boolean intersectsXZ(Bounds b) {return minX<=b.maxX&&maxX>=b.minX&&minZ<=b.maxZ&&maxZ>=b.minZ;}
-        boolean containsXZ(Point p) {return p.x()>=minX-EPS&&p.x()<=maxX+EPS&&p.z()>=minZ-EPS&&p.z()<=maxZ+EPS;}
-        boolean near(Point p,double d) {return p.x()>=minX-d&&p.x()<=maxX+d&&p.y()>=minY-d&&p.y()<=maxY+d&&p.z()>=minZ-d&&p.z()<=maxZ+d;}
-        double distanceSquared(Point p,boolean ignoreY) {
-            double dx=Math.max(Math.max(minX-p.x(),0),p.x()-maxX);
-            double dy=ignoreY ? 0 : Math.max(Math.max(minY-p.y(),0),p.y()-maxY);
-            double dz=Math.max(Math.max(minZ-p.z(),0),p.z()-maxZ);
-            return dx*dx+dy*dy+dz*dz;
-        }
-    }
-    private record Segment(int road,Point a,Point b,Bounds bounds) {
-        Segment(int road,Point a,Point b) {this(road,a,b,Bounds.of(List.of(a,b)));}
-    }
-    private record Cell(String dimension,long x,long y,long z) {}
 
-    /** Spatial broadphase keeps usual short detected road segments out of an all-pairs scan. */
-    private static final class RoadIndex {
-        private static final int MAX_CELLS=2048;
-        private final double cellSize;
-        private final Map<Cell,List<Segment>> cells=new HashMap<>();
-        private final Map<String,List<Segment>> all=new HashMap<>(),overflow=new HashMap<>();
-        RoadIndex(double cellSize) {this.cellSize=cellSize;}
-        void add(Segment segment) {
-            String dimension=segment.a().dimension();
-            all.computeIfAbsent(dimension,k->new ArrayList<>()).add(segment);
-            List<Cell> keys=keys(segment.bounds(),dimension);
-            if(keys==null)overflow.computeIfAbsent(dimension,k->new ArrayList<>()).add(segment);
-            else for(Cell key:keys)cells.computeIfAbsent(key,k->new ArrayList<>()).add(segment);
+        // Read-only after construction. A worker can derive a new graph while this one is in use.
+        int find(int node) {
+            while (node != parent[node]) node = parent[node];
+            return node;
         }
-        Collection<Segment> query(Bounds bounds,String dimension) {
-            List<Cell> keys=keys(bounds,dimension);
-            if(keys==null)return all.getOrDefault(dimension,List.of());
-            Set<Segment> result=new HashSet<>(overflow.getOrDefault(dimension,List.of()));
-            for(Cell key:keys)result.addAll(cells.getOrDefault(key,List.of()));
-            return result;
+
+        void union(int a, int b) { union(a, b, null); }
+
+        void union(int first, int second, String portalId) {
+            int a = find(first), b = find(second);
+            if (a == b) return;
+            if (size[a] < size[b]) { int swap = a; a = b; b = swap; }
+            parent[b] = a;
+            size[a] += size[b];
+            link(first, second, edges * 2);
+            link(second, first, edges * 2 + 1);
+            portal[edges++] = portalId;
         }
-        private List<Cell> keys(Bounds b,String dimension) {
-            long x=(long)Math.floor(b.minX/cellSize),y=(long)Math.floor(b.minY/cellSize),z=(long)Math.floor(b.minZ/cellSize);
-            double nx=(double)(long)Math.floor(b.maxX/cellSize)-x+1,ny=(double)(long)Math.floor(b.maxY/cellSize)-y+1,nz=(double)(long)Math.floor(b.maxZ/cellSize)-z+1;
-            if(nx<1||ny<1||nz<1||nx*ny*nz>MAX_CELLS)return null;
-            List<Cell> result=new ArrayList<>((int)(nx*ny*nz));
-            for(int i=0;i<(int)nx;i++)for(int j=0;j<(int)ny;j++)for(int k=0;k<(int)nz;k++)result.add(new Cell(dimension,x+i,y+j,z+k));
-            return result;
+
+        private void link(int start, int end, int edge) {
+            neighbor[edge] = end;
+            next[edge] = head[start];
+            head[start] = edge;
+        }
+
+        List<Integer> path(int start, int end) {
+            if (start == end) return List.of();
+            int[] inbound = new int[parent.length];
+            Arrays.fill(inbound, -1);
+            int[] queue = new int[parent.length];
+            int cursor = 0, limit = 0;
+            queue[limit++] = start;
+            inbound[start] = -2;
+            while (cursor < limit && inbound[end] == -1) {
+                for (int edge = head[queue[cursor++]]; edge >= 0; edge = next[edge]) {
+                    int node = neighbor[edge];
+                    if (inbound[node] != -1) continue;
+                    inbound[node] = edge;
+                    queue[limit++] = node;
+                }
+            }
+            List<Integer> path = new ArrayList<>();
+            for (int node = end; node != start; node = neighbor[inbound[node] ^ 1]) path.add(inbound[node]);
+            Collections.reverse(path);
+            return path;
         }
     }
 }

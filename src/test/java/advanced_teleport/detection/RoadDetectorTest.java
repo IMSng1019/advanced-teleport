@@ -47,11 +47,65 @@ class RoadDetectorTest {
         assertTrue(scan(grid,DIM,new Cell(0,64,0),SETTINGS).roads().isEmpty());
     }
 
+    @Test void aContinuousLaneCannotBorrowAlternatingPartnersForStraightOrSlopedEdges() {
+        for (boolean slope : List.of(false, true)) {
+            Grid grid = new Grid();
+            Cell center = new Cell(0, 64, 0);
+            for (int x = -3; x <= 3; x++) {
+                int y = slope && x > 0 ? 65 : 64;
+                Shape shape = slope && x == 0 ? Shape.ASCENDING_EAST : Shape.EAST_WEST;
+                var rail = new BlockSample(Kind.POWERED_RAIL, shape, true);
+                grid.put(x, y, 0, rail);
+                grid.put(x, y, x % 2 == 0 ? 2 : -2, rail);
+            }
+            var oldEdge = new Road("auto:rail:" + DIM + ":0:64:0:1:" + (slope ? 1 : 0), DIM, List.of(
+                    new Point(DIM, .5, 64.125, .5), new Point(DIM, 1.5, slope ? 65.125 : 64.125, .5)),
+                    RoadKind.RAIL, false);
+            assertTrue(discover(grid, DIM, center, SETTINGS).isEmpty());
+            assertEquals(RailCheck.NO_CONTINUITY, checkRail(grid, center, SETTINGS));
+            assertTrue(RoadDiagnostics.inspect(grid, DIM, center, SETTINGS).contains(slope ? "1 65 2" : "1 64 2"));
+            assertTrue(validateCandidates(grid, DIM, List.of(oldEdge), SETTINGS).isEmpty());
+            assertTrue(validateExistingCandidates(grid, DIM, List.of(oldEdge), SETTINGS).rejectedIds().contains(oldEdge.id()));
+            grid.put(1, slope ? 65 : 64, 2, new BlockSample(Kind.POWERED_RAIL, Shape.EAST_WEST, true));
+            assertEquals(List.of(oldEdge), validateCandidates(grid, DIM, List.of(oldEdge), SETTINGS));
+            assertEquals(RailCheck.VALID, checkRail(grid, center, SETTINGS));
+            assertEquals(RailCheck.VALID, checkRail(grid, new Cell(1, slope ? 65 : 64, 0), SETTINGS));
+        }
+    }
+
+    @Test void railDiagnosticsUseVerifiedEdgesAndPreserveUnknownNeighbors() {
+        Grid grid = new Grid();
+        Cell center = new Cell(0, 64, 0);
+        assertEquals(RailCheck.NOT_RAIL, checkRail(grid, center, SETTINGS));
+        grid.rail(0, 0, Shape.NORTH_SOUTH, false);
+        assertEquals(RailCheck.NOT_POWERED, checkRail(grid, center, SETTINGS));
+        grid.rail(0, 0, Shape.NORTH_SOUTH, true);
+        assertEquals(RailCheck.NO_PARTNER, checkRail(grid, center, SETTINGS));
+        BlockSource partial = (x,y,z) -> x < 0 ? BlockSample.UNLOADED : grid.blockAt(x,y,z);
+        assertEquals(RailCheck.UNKNOWN, checkRail(partial, center, SETTINGS));
+        grid.put(0, 64, 0, new BlockSample(Kind.RAIL, Shape.SOUTH_EAST, false));
+        assertEquals(RailCheck.INVALID_BEND, checkRail(grid, center, SETTINGS));
+        assertEquals(RailCheck.VALID, checkRail(offsetBend(), center, SETTINGS));
+    }
+
     @Test void guardedThreeWideIceRoadProducesCenterline() {
         Grid grid = iceStraight(3);
         var result = scan(grid,DIM,new Cell(0,64,1),SETTINGS);
         assertTrue(result.roads().stream().anyMatch(r -> r.kind()==RoadKind.ICE));
         assertTrue(result.roads().stream().allMatch(r -> r.points().stream().allMatch(p -> p.z()==1.5)));
+    }
+
+    @Test void iceRoadDiagnosticsPointToActualMissingBlockAndRespectJunctions() {
+        var center = new Cell(0, 64, 1);
+        Grid grid = iceStraight(3);
+        assertTrue(RoadDiagnostics.inspect(grid, DIM, center, SETTINGS).contains("通过"));
+        grid.put(0, 65, -1, BlockSample.AIR);
+        assertTrue(RoadDiagnostics.inspect(grid, DIM, center, SETTINGS).contains("缺少完整护栏  0 65 -1"));
+        grid.put(0, 65, -1, BlockSample.SOLID);
+        grid.put(0, 66, 2, BlockSample.PARTIAL);
+        assertTrue(RoadDiagnostics.inspect(grid, DIM, center, SETTINGS).contains("被阻挡  0 66 2"));
+        assertTrue(RoadDiagnostics.inspect(iceJunction(5, 15), DIM,
+                new Cell(2, 64, 2), SETTINGS).contains("有效转弯或路口"));
     }
 
     @Test void overwideIceAndMissingGuardrailsAreRejected() {

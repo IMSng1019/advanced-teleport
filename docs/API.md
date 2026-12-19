@@ -361,8 +361,25 @@ public final class StationDemoClient implements ClientModInitializer {
 
 同维度城市有正面积重叠时双向连通，仍保留各自 ID 和边界。只共边或共点不自动连接。道路穿过多边形边界也能建立城市连接，不要求折线顶点正好落在城市内。道路间按三维线段最短距离判断，距离等于阈值仍连通。连通关系可沿道路、城市和双向配对门传递。
 
+### 本地路网查询
+
+使用当前快照与服务端配置构造 `new GraphEngine(snapshot, config.graphSettings())`。后续调用 `engine.updated(nextSnapshot, settings)` 返回新实例，旧实例仍可读。道路改变时复用保留下来的连通关系，拆除桥接道路后会检查拆分区域的其他连接。只改站点可复用连通分量，城市、传送门或联结配置变化时重新计算连通关系。一次自动道路处理批次可合并多个方块变化，监听器按已发布的快照接收更新。
+
+| 调用 | 结果 |
+| --- | --- |
+| `RoadSpatialIndex.of(snapshot).byId(id)` | 按 ID 查找道路，找不到返回 `null` |
+| `RoadSpatialIndex.of(snapshot).inBox(dimension, minX, minZ, maxX, maxZ)` | 同维度包围盒与查询范围相交的道路，已去重。精确距离仍用 `Geometry` 或 `findRoadCandidates` 计算 |
+| `engine.sameNetwork(source, strict, target)` | 起点按指定模式、目标按城市与道路范围判定，检查双方是否有公共连通分量 |
+| `engine.reachableRoadFilter(source, strict)` | 一次确定起点网络，返回可用于筛选多条道路的谓词 |
+| `engine.activeStations()`、`engine.reachableStations(source, strict)` | 全部有效站点、从起点可达的有效站点 |
+| `engine.route(source, strict, landing)` | 传入 `resolve` 返回的图上落点，得到实际联结示例。每个 `RouteStep` 的 `cityId`、`roadKind`、`portalId` 中有一项非空，连续同类路段合并为一项，`count` 表示段数 |
+
+路线根据连通图中的生成树构造，可能随更新改变，不能用作最短路线或实际里程。客户端预览和图层不会授权传送。可选的 `sync_applied_v1` 回执只用于管理员诊断，只有在客户端已应用同步图后才发送。服务端仅接受与最后一次完整发送的传输编号和路网版本一致的回执。
+
+### 模式与落点
+
 `default` 选择起点连通范围内、目标维度中最接近目标的几何位置。`strict` 要求起点靠近一个有效站点，选择起点网络中距目标网络最近的站点；它不会直接跳到一个原本不属于起点网络的目标站点。距离相同时，比较到请求目标的最短传送门路线：同维度使用直线距离，跨门代价为 0。这不是沿铁路行驶的里程。
 
-两种模式都由服务端独立复算。默认 `safeLanding=false`，保留精确图坐标；管理员可以显式启用安全落点搜索。朝向和 `facing` 由原版命令语法传入后保留。
+两种模式都由服务端独立复算。默认 `safeLanding=false`，保留精确图坐标。管理员启用安全落点搜索后，站点可在同一 X/Z 上调整高度，调整不超过 1.5 格及服务端配置的垂直范围。朝向和 `facing` 由原版命令语法传入后保留。
 
 同步使用压缩全量图和版本化增量。服务端保存改动记录的事务由后台线程执行，正常停止时等待最新保存完成；客户端缓存会被读取，但本次连接获得服务端同步之前不参与活动的 TP 计算。

@@ -9,6 +9,7 @@
       "advanced_teleport.gametest.AdvancedTeleportGameTests",
       "advanced_teleport.gametest.RoadDetectionGameTests",
       "advanced_teleport.gametest.RuntimeRegressionGameTests",
+      "advanced_teleport.gametest.NetworkCommandGameTests",
       "advanced_teleport.gametest.PortalRegressionGameTests"
     ]
   },

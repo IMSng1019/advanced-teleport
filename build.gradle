@@ -5,6 +5,10 @@ plugins {
 
 repositories {
 	mavenCentral()
+	maven {
+		url = 'https://maven.terraformersmc.com/'
+		content { includeGroup 'com.terraformersmc' }
+	}
 	// Add repositories to retrieve artifacts from in here.
 	// You should only use this when depending on other mods because
 	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
@@ -24,6 +28,11 @@ loom {
 }
 
 sourceSets {
+	test {
+		// Pure overlay geometry is client-only, even when tested without a game instance.
+		compileClasspath += sourceSets.client.output
+		runtimeClasspath += sourceSets.client.output
+	}
 	gametest {
 		compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
 		runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
@@ -54,6 +63,7 @@ dependencies {
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	modCompileOnly('com.terraformersmc:modmenu:9.2.0') { transitive = false }
 	implementation include('org.xerial:sqlite-jdbc:3.49.1.0')
 	testImplementation platform('org.junit:junit-bom:5.12.2')
 	testImplementation 'org.junit.jupiter:junit-jupiter'

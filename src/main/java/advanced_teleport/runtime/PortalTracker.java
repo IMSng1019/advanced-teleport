@@ -184,7 +184,7 @@ public final class PortalTracker {
         entrances.putIfAbsent(key(point),new Lookup(point,0,clock+1));
     }
 
-    private void scheduleLinkChecks() {
+    void scheduleLinkChecks() {
         editor.snapshot().portals().stream().filter(portal->!portal.protectedEntry())
                 .map(PortalLink::id).filter(id->id.startsWith("auto:")).forEach(linkChecks::add);
     }

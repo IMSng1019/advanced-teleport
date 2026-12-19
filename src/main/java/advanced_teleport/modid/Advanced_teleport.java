@@ -54,6 +54,14 @@ public class Advanced_teleport implements ModInitializer {
 		ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->{var service=AtpServer.get(server);if(service!=null)service.disconnected(handler.player);});
 		CommandRegistrationCallback.EVENT.register((dispatcher,registry,environment)->AtpCommands.register(dispatcher));
 		StationProtocol.registerServer();
+		ServerPlayNetworking.registerGlobalReceiver(Protocol.SYNC_APPLIED,(server,player,handler,buf,response)->{
+			if (buf.readableBytes() != 16) return;
+			long transfer = buf.readLong(), revision = buf.readLong();
+			server.execute(() -> {
+				var service = AtpServer.get(server);
+				if (service != null && player.networkHandler == handler) service.acknowledge(player, transfer, revision);
+			});
+		});
 		ServerPlayNetworking.registerGlobalReceiver(Protocol.ROAD_CHANGE,(server,player,handler,buf,response)->{
 			try {
 				var proposal=Protocol.readRoadProposal(buf);

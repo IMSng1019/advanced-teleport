@@ -48,6 +48,17 @@ public final class RoadDetector {
         return new Scan(source,dimension,settings).around(changed,false).roads();
     }
 
+    public enum RailCheck { NOT_RAIL, NOT_POWERED, NO_PARTNER, NO_CONTINUITY, INVALID_BEND, UNKNOWN, VALID }
+
+    /** Explain a single rail using the same edge checks as discovery, without scanning the whole neighborhood. */
+    public static RailCheck checkRail(BlockSource source, Cell center, DetectorSettings settings) {
+        try {
+            return new Scan(source, "", settings).checkRail(center);
+        } catch (Unavailable ignored) {
+            return RailCheck.UNKNOWN;
+        }
+    }
+
     /** Validates uploaded automatic segments against authoritative blocks without an area scan. */
     public static List<Road> validateCandidates(BlockSource source,String dimension,List<Road> candidates,DetectorSettings settings) {
         Set<Road> submitted=Set.copyOf(candidates);
@@ -130,6 +141,12 @@ public final class RoadDetector {
     }
 
     private record Step(Direction direction, int rise) {}
+    /** Undirected track edge stored in the detector's east/south orientation. */
+    private record TrackEdge(Cell first, Cell second) {
+        static TrackEdge of(Cell a, Cell b) {
+            return a.x() > b.x() || a.z() > b.z() ? new TrackEdge(b, a) : new TrackEdge(a, b);
+        }
+    }
     private record Visit(Cell cell, int distance) {}
     private record Span(Cell anchor, int width, boolean alongX) {
         Point point(String dimension) {
@@ -147,7 +164,7 @@ public final class RoadDetector {
         private final String dimension;
         private final DetectorSettings settings;
         private final Map<Cell, BlockSample> samples = new HashMap<>();
-        private final Map<Cell, Boolean> qualifiedRails = new HashMap<>();
+        private final Set<TrackEdge> cornerEdges = new HashSet<>();
         private final Map<Cell, Boolean> qualifiedCorners = new HashMap<>();
         private final List<Road> roads = new ArrayList<>();
         private final Set<String> examinedIds = new LinkedHashSet<>();
@@ -257,7 +274,7 @@ public final class RoadDetector {
             if (!usableRail(a)) return null;
             BlockSample b=block(second);
             if (!usableRail(b) || !connected(first,a,second,b,direction)
-                    || !qualifiedRail(first) || !qualifiedRail(second)) return null;
+                    || !qualifiedEdge(first, a, second, b, direction)) return null;
             return new Road(id,dimension,List.of(railPoint(first),railPoint(second)),RoadKind.RAIL,false);
         }
 
@@ -272,35 +289,56 @@ public final class RoadDetector {
             return false;
         }
 
-        private boolean qualifiedRail(Cell cell) {
-            Boolean existing=qualifiedRails.get(cell);
-            if(existing!=null) return existing;
-            boolean unknown=false;
-            try {if(straightPair(cell)){qualifiedRails.put(cell,true);return true;}}
-            catch(Unavailable ignored){unknown=true;}
-            try {if(nearPairedCorner(cell)){qualifiedRails.put(cell,true);return true;}}
-            catch(Unavailable ignored){unknown=true;}
-            if(unknown)throw new Unavailable();
-            qualifiedRails.put(cell,false);
+        private boolean qualifiedEdge(Cell first, BlockSample a, Cell second, BlockSample b, Direction direction) {
+            TrackEdge edge = TrackEdge.of(first, second);
+            if (cornerEdges.contains(edge)) return true;
+            boolean unknown = false;
+            if (a.kind() == Kind.POWERED_RAIL && b.kind() == Kind.POWERED_RAIL) {
+                // Both partner rails must be on the same side. Matching both shapes and heights
+                // also guarantees the offset edge has the same connection across a slope.
+                int separation = settings.railStraightGap() + 1;
+                for (int sign : new int[]{-1, 1}) {
+                    int dx = direction.x == 0 ? sign * separation : 0;
+                    int dz = direction.z == 0 ? sign * separation : 0;
+                    try {
+                        if (a.equals(block(first.add(dx, 0, dz))) && b.equals(block(second.add(dx, 0, dz))))
+                            return true;
+                    } catch (Unavailable ignored) { unknown = true; }
+                }
+            }
+            if (nearPairedCorner(edge)) return true;
+            if (unknown) throw new Unavailable();
             return false;
         }
 
-        private boolean straightPair(Cell cell) {
-            BlockSample state=block(cell);
-            if(state.kind()!=Kind.POWERED_RAIL || !state.powered() || isCorner(state.shape())) return false;
-            boolean eastWest=state.shape()==Shape.EAST_WEST || state.shape()==Shape.ASCENDING_EAST
-                    || state.shape()==Shape.ASCENDING_WEST;
-            int separation=settings.railStraightGap()+1;
-            boolean unavailable=false;
-            for(int sign:new int[]{-1,1}) {
-                Cell candidate=cell.add(eastWest?0:sign*separation,0,eastWest?sign*separation:0);
-                try {
-                    BlockSample other=block(candidate);
-                    if(other.kind()==Kind.POWERED_RAIL && other.powered() && state.shape()==other.shape()) return true;
-                } catch(Unavailable ignored) { unavailable=true; }
+        private RailCheck checkRail(Cell center) {
+            BlockSample state = block(center);
+            if (state.kind() == Kind.POWERED_RAIL && !state.powered()) return RailCheck.NOT_POWERED;
+            if (!usableRail(state)) return RailCheck.NOT_RAIL;
+            boolean unknown = false;
+            for (Step step : steps(state.shape())) {
+                Direction direction = step.direction();
+                for (int dy = -1; dy <= 1; dy++) {
+                    Cell next = direction.offset(center, 1).add(0, dy, 0);
+                    try {
+                        BlockSample neighbor = block(next);
+                        if (usableRail(neighbor) && connected(center, state, next, neighbor, direction)
+                                && qualifiedEdge(center, state, next, neighbor, direction)) return RailCheck.VALID;
+                    } catch (Unavailable ignored) { unknown = true; }
+                }
             }
-            if(unavailable) throw new Unavailable();
-            return false;
+            if (unknown) return RailCheck.UNKNOWN;
+            if (state.kind() == Kind.RAIL) return RailCheck.INVALID_BEND;
+            boolean eastWest = state.shape() == Shape.EAST_WEST || state.shape() == Shape.ASCENDING_EAST
+                    || state.shape() == Shape.ASCENDING_WEST;
+            int gap = settings.railStraightGap() + 1;
+            for (int offset : new int[]{-gap, gap}) {
+                try {
+                    if (state.equals(block(center.add(eastWest ? 0 : offset, 0, eastWest ? offset : 0))))
+                        return RailCheck.NO_CONTINUITY;
+                } catch (Unavailable ignored) { unknown = true; }
+            }
+            return unknown ? RailCheck.UNKNOWN : RailCheck.NO_PARTNER;
         }
 
         private boolean pairedCorner(Cell cell) {
@@ -330,20 +368,24 @@ public final class RoadDetector {
 
         private boolean validCornerApproaches(Cell first,Cell second,Shape shape) {
             boolean unknown=false;
-            Set<Cell> proof=new HashSet<>();
+            Set<TrackEdge> proof=new HashSet<>();
             for(Step arm:steps(shape)) {
                 try {if(!pairedApproach(first,second,arm.direction(),proof))return false;}
                 catch(Unavailable ignored){unknown=true;}
             }
             if(unknown)throw new Unavailable();
             // Only the proven continuous bend/transition is exceptional; nearby lone rails are not.
-            for(Cell cell:proof)qualifiedRails.put(cell,true);
+            cornerEdges.addAll(proof);
             return true;
         }
 
         private record Approach(Map<Cell,List<Cell>> paths,boolean unknown) {}
 
-        private boolean pairedApproach(Cell first,Cell second,Direction direction,Set<Cell> proof) {
+        private static void recordApproach(Set<TrackEdge> proof, List<Cell> path) {
+            for (int i = 1; i < path.size(); i++) proof.add(TrackEdge.of(path.get(i - 1), path.get(i)));
+        }
+
+        private boolean pairedApproach(Cell first,Cell second,Direction direction,Set<TrackEdge> proof) {
             boolean alongX=direction.x!=0;
             int offset=alongX?second.z()-first.z():second.x()-first.x();
             int spacing=settings.railStraightGap()+1;
@@ -361,7 +403,8 @@ public final class RoadDetector {
                 Cell left=a.get(a.size()-1),right=b.get(b.size()-1);
                 int finalOffset=alongX?right.z()-left.z():right.x()-left.x();
                 if(finalOffset!=Integer.signum(offset)*spacing)return false;
-                proof.addAll(a);proof.addAll(b);
+                recordApproach(proof, a);
+                recordApproach(proof, b);
                 return true;
             }
             Approach a=approach(first,direction,Math.abs(target-firstCoordinate));
@@ -370,7 +413,9 @@ public final class RoadDetector {
                 BlockSample l=block(left),r=block(right);
                 if(left.y()==right.y()&&l.kind()==Kind.POWERED_RAIL&&l.powered()
                         &&r.kind()==Kind.POWERED_RAIL&&r.powered()&&l.shape()==r.shape()) {
-                    proof.addAll(a.paths().get(left));proof.addAll(b.paths().get(right));return true;
+                    recordApproach(proof, a.paths().get(left));
+                    recordApproach(proof, b.paths().get(right));
+                    return true;
                 }
             }
             if(a.unknown()||b.unknown())throw new Unavailable();
@@ -432,10 +477,10 @@ public final class RoadDetector {
             return new Approach(frontier,unknown);
         }
 
-        private boolean nearPairedCorner(Cell start) {
+        private boolean nearPairedCorner(TrackEdge edge) {
             var queue=new ArrayDeque<Visit>();
             var visited=new HashSet<Cell>();
-            queue.add(new Visit(start,0));
+            queue.add(new Visit(edge.first(),0));
             int maximum=settings.maxCornerOffset()+3;
             boolean unknown=false;
             while(!queue.isEmpty()) {
@@ -445,7 +490,7 @@ public final class RoadDetector {
                 try {state=block(visit.cell());}
                 catch(Unavailable ignored){unknown=true;continue;}
                 if(!usableRail(state)) continue;
-                try {if(pairedCorner(visit.cell())&&Boolean.TRUE.equals(qualifiedRails.get(start))) return true;}
+                try {if(pairedCorner(visit.cell()) && cornerEdges.contains(edge)) return true;}
                 catch(Unavailable ignored){unknown=true;}
                 if(visit.distance()>=maximum) continue;
                 for(Step step:steps(state.shape())) for(int dy=-1;dy<=1;dy++) {

@@ -25,7 +25,6 @@ import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Box;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -49,6 +48,7 @@ public final class AtpServer implements AutoCloseable {
     private long engineRevision = -1, configEpoch, clock, nextRequest, nextTransfer, acceptedRoadProposals;
     private final Map<Change,DirtyChange> changes = new LinkedHashMap<>();
     private final Map<String, ChunkJob> chunkJobs = new LinkedHashMap<>();
+    private final Set<String> priorityChunks = new LinkedHashSet<>();
     private final Map<String,net.minecraft.world.chunk.WorldChunk> loadedChunks=new HashMap<>();
     private final Map<String,Long> completenessAudits=new HashMap<>();
     private final Map<UUID, Pending> pending = new HashMap<>();
@@ -58,6 +58,9 @@ public final class AtpServer implements AutoCloseable {
     private final Map<UUID, Stamp> failedSync=new HashMap<>();
     private final Map<UUID, long[]> proposalBudgets = new HashMap<>();
     private final Map<UUID, Long> lastRequest = new HashMap<>();
+    final JourneyPlanner journeys = new JourneyPlanner(this);
+    private final long[] tickNanos = new long[100];
+    private long rebuildCount, lastBuildNanos;
     private final ExecutorService syncWorker=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"ATP sync encoder");t.setDaemon(true);return t;});
     private final Map<EncodingKey,CompletableFuture<byte[]>> encoded=new LinkedHashMap<>();
     private record Change(String dimension, BlockPos pos) {}
@@ -67,16 +70,16 @@ public final class AtpServer implements AutoCloseable {
         boolean hasProposal, authoritativeEdit;
         DirtyChange(long tick){queuedAt=tick;}
     }
-    private record Pending(long id,long revision,long configEpoch,long deadline,Point target,Point expected,
+    private record Pending(long id,long revision,long configEpoch,long deadline,Point target,Point expected,Point previewLanding,
                            float yaw,float pitch,Consumer<ServerPlayerEntity> afterTeleport) {}
     private record Stamp(long revision, long configEpoch) {}
-    private record Delivered(Snapshot graph,long epoch) {}
+    private record Delivered(Snapshot graph, long epoch, long transfer, boolean acknowledged) {}
     private record EncodingKey(long baseRevision,long targetRevision,long epoch) {}
     private record PendingEncoding(Stamp stamp,Snapshot graph,CompletableFuture<byte[]> bytes) {}
     private static final class ChunkJob {
         final ServerWorld world; final net.minecraft.world.chunk.WorldChunk chunk;
-        final Set<BlockPos> seeds = new LinkedHashSet<>(); int cursor;
-        boolean priority;
+        final Set<BlockPos> seeds = new LinkedHashSet<>();
+        int section;
         ChunkJob(ServerWorld world,net.minecraft.world.chunk.WorldChunk chunk){this.world=world;this.chunk=chunk;}
     }
     private static final class Transfer {
@@ -127,7 +130,12 @@ public final class AtpServer implements AutoCloseable {
     public boolean restricts(ServerCommandSource source) { return enabled() && source.isExecutedByPlayer() && !source.hasPermissionLevel(2); }
     public GraphEngine engine() {
         if (engine == null || engineRevision != snapshot().revision()) {
-            engine = new GraphEngine(snapshot(), config.graphSettings()); engineRevision = snapshot().revision();
+            long start = System.nanoTime();
+            engine = engine == null ? new GraphEngine(snapshot(), config.graphSettings())
+                    : engine.updated(snapshot(), config.graphSettings());
+            engineRevision = snapshot().revision();
+            lastBuildNanos = System.nanoTime() - start;
+            rebuildCount++;
         }
         return engine;
     }
@@ -140,7 +148,7 @@ public final class AtpServer implements AutoCloseable {
         requireThread();Snapshot s=snapshot();
         boolean exists=switch(type){
             case "city"->s.cities().stream().anyMatch(e->e.id().equals(id));
-            case "road"->s.roads().stream().anyMatch(e->e.id().equals(id));
+            case "road" -> RoadSpatialIndex.of(s).byId(id) != null;
             case "station"->s.stations().stream().anyMatch(e->e.id().equals(id));
             case "portal"->s.portals().stream().anyMatch(e->e.id().equals(id));
             default->false;
@@ -159,12 +167,13 @@ public final class AtpServer implements AutoCloseable {
             if (player != null) failure(player, AtpCode.STALE_GRAPH, "传送配置已更新，本次请求已取消。请等待同步后重试。");
         }
         pending.clear(); configEpoch++;
+        journeys.clear();
         if(detectionChanged){
             Set<String> automatic=new HashSet<>();
             for(Road road:snapshot().roads())if(!road.protectedEntry())automatic.add(road.id());
             editor.applyAutomatic(List.of(),automatic);
             store.submit(snapshot(), detectorSettings(config));
-            changes.clear();chunkJobs.clear();
+            changes.clear();chunkJobs.clear();priorityChunks.clear();
             for(var chunk:List.copyOf(loadedChunks.values()))
                 if(chunk.getWorld() instanceof ServerWorld world)chunkLoaded(world,chunk);
         }
@@ -176,7 +185,7 @@ public final class AtpServer implements AutoCloseable {
     public static Point point(Entity entity) {
         return new Point(entity.getWorld().getRegistryKey().getValue().toString(), entity.getX(), entity.getY(), entity.getZ());
     }
-    private ServerWorld world(String dimension) {
+    ServerWorld world(String dimension) {
         return server.getWorld(RegistryKey.of(RegistryKeys.WORLD, new Identifier(dimension)));
     }
     public void enqueue(String dimension, BlockPos pos) {
@@ -201,9 +210,18 @@ public final class AtpServer implements AutoCloseable {
     }
     private Set<String> affectedAutomaticIds(Change change,DetectorSettings settings){
         Set<String> ids=new HashSet<>();
-        for(Road road:snapshot().roads())if(!road.protectedEntry()&&road.dimension().equals(change.dimension())
-                &&RoadDetector.candidateAnchor(change.dimension(),road.id()).map(c->withinScan(c,change.pos(),settings)).orElse(false))ids.add(road.id());
+        for (Road road : automaticInScan(change, settings)) ids.add(road.id());
         return ids;
+    }
+    private List<Road> automaticInScan(Change change, DetectorSettings settings) {
+        BlockPos p = change.pos();
+        // An ice junction's anchor is a corner of the square, not its centerline. Include
+        // a full lane width here before applying the original exact anchor test.
+        int radius = settings.scanRadius() + settings.iceMaxWidth() + 1;
+        return RoadSpatialIndex.of(snapshot()).inBox(change.dimension(), p.getX() - radius, p.getZ() - radius,
+                        p.getX() + radius, p.getZ() + radius).stream()
+                .filter(road -> !road.protectedEntry() && RoadDetector.candidateAnchor(change.dimension(), road.id())
+                        .map(cell -> withinScan(cell, p, settings)).orElse(false)).toList();
     }
     public void chunkLoaded(ServerWorld world,net.minecraft.world.chunk.WorldChunk chunk) {
         String dimension=world.getRegistryKey().getValue().toString();
@@ -212,10 +230,13 @@ public final class AtpServer implements AutoCloseable {
         if(chunkJobs.containsKey(key))return;
         ChunkJob job=new ChunkJob(world,chunk);
         // Old segments also seed a scan: a road removed while this chunk was unloaded must disappear.
-        for(Road road:snapshot().roads())if(!road.protectedEntry()&&road.dimension().equals(dimension)) {
+        int margin = detectorSettings(config).scanRadius();
+        var area = chunk.getPos();
+        for (Road road : RoadSpatialIndex.of(snapshot()).inBox(dimension, area.getStartX() - margin,
+                area.getStartZ() - margin, area.getEndX() + margin + 1, area.getEndZ() + margin + 1)) {
+            if (road.protectedEntry()) continue;
             for(Point p:road.points()) {
                 BlockPos pos=BlockPos.ofFloored(p.x(),p.y()-1,p.z());
-                int margin=new DetectorSettings(config.railStraightGap,config.railCornerMinGap,config.railCornerMaxGap,config.iceMinWidth,config.iceMaxWidth).scanRadius();
                 if(pos.getX()>=chunk.getPos().getStartX()-margin&&pos.getX()<=chunk.getPos().getEndX()+margin
                         &&pos.getZ()>=chunk.getPos().getStartZ()-margin&&pos.getZ()<=chunk.getPos().getEndZ()+margin)job.seeds.add(seed(pos));
             }
@@ -224,33 +245,45 @@ public final class AtpServer implements AutoCloseable {
     }
     public void chunkUnloaded(ServerWorld world,net.minecraft.world.chunk.WorldChunk chunk){
         String key=world.getRegistryKey().getValue()+":"+chunk.getPos().toLong();
-        loadedChunks.remove(key);chunkJobs.remove(key);completenessAudits.remove(key);
+        loadedChunks.remove(key);chunkJobs.remove(key);priorityChunks.remove(key);completenessAudits.remove(key);
     }
     private static DetectorSettings detectorSettings(AtpConfig config){
         return new DetectorSettings(config.railStraightGap,config.railCornerMinGap,config.railCornerMaxGap,config.iceMinWidth,config.iceMaxWidth);
     }
     private static BlockPos seed(BlockPos p){return new BlockPos(Math.floorDiv(p.getX(),8)*8+4,Math.floorDiv(p.getY(),4)*4+2,Math.floorDiv(p.getZ(),8)*8+4);}
+    /** Inspect at most one occupied infrastructure section or eight empty chunks per tick. */
     private void discoverLoadedRoads() {
-        if(chunkJobs.isEmpty()||changes.size()>4096)return;
-        var entry=chunkJobs.entrySet().stream().filter(e->e.getValue().priority).findFirst().orElseGet(()->chunkJobs.entrySet().iterator().next());
-        var job=entry.getValue();
-        if(!job.world.isChunkLoaded(job.chunk.getPos().x,job.chunk.getPos().z)){chunkJobs.remove(entry.getKey());return;}
-        var sections=job.chunk.getSectionArray();int budget=4096;
-        while(budget-->0 && job.cursor<sections.length*4096) {
-            int cursor=job.cursor++;var section=sections[cursor>>12];
-            if(section.isEmpty()){job.cursor=((cursor>>12)+1)*4096;continue;}
-            int x=cursor&15,z=(cursor>>4)&15,y=(cursor>>8)&15;
-            var state=section.getBlockState(x,y,z);
-            if(state.isOf(Blocks.NETHER_PORTAL)||state.isOf(Blocks.END_PORTAL))
-                portals.loadedPortal(job.world,new BlockPos(job.chunk.getPos().getStartX()+x,job.world.getBottomY()+(cursor>>12)*16+y,job.chunk.getPos().getStartZ()+z));
-            if(state.getBlock() instanceof net.minecraft.block.AbstractRailBlock||state.isOf(Blocks.BLUE_ICE)||state.isOf(Blocks.NETHER_PORTAL)) {
-                job.seeds.add(seed(new BlockPos(job.chunk.getPos().getStartX()+x,job.world.getBottomY()+(cursor>>12)*16+y,job.chunk.getPos().getStartZ()+z)));
+        for (int remaining = 8; remaining > 0 && !chunkJobs.isEmpty() && changes.size() <= 4096; remaining--) {
+            String key = (priorityChunks.isEmpty() ? chunkJobs.keySet() : priorityChunks).iterator().next();
+            var job = chunkJobs.get(key);
+            var area = job.chunk.getPos();
+            boolean loaded = job.world.isChunkLoaded(area.x, area.z);
+            boolean scanned = false;
+            var sections = job.chunk.getSectionArray();
+            while (loaded && job.section < sections.length) {
+                int sectionIndex = job.section++;
+                var section = sections[sectionIndex];
+                if (section.isEmpty() || !section.hasAny(BlockUpdates::infrastructure)) continue;
+                for (int i = 0; i < 4096; i++) {
+                    int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
+                    var state = section.getBlockState(x, y, z);
+                    if (!BlockUpdates.infrastructure(state)) continue;
+                    BlockPos pos = new BlockPos(area.getStartX() + x,
+                            job.world.getBottomY() + sectionIndex * 16 + y, area.getStartZ() + z);
+                    if (state.isOf(Blocks.NETHER_PORTAL) || state.isOf(Blocks.END_PORTAL))
+                        portals.loadedPortal(job.world, pos);
+                    if (!state.isOf(Blocks.END_PORTAL)) job.seeds.add(seed(pos));
+                }
+                scanned = true;
+                break;
             }
-        }
-        if(job.cursor>=sections.length*4096) {
-            chunkJobs.remove(entry.getKey());
-            String dimension=job.world.getRegistryKey().getValue().toString();
-            for(BlockPos pos:job.seeds)enqueue(dimension,pos);
+            if (!loaded || job.section == sections.length) {
+                chunkJobs.remove(key);
+                priorityChunks.remove(key);
+                String dimension = job.world.getRegistryKey().getValue().toString();
+                if (loaded) for (BlockPos pos : job.seeds) enqueue(dimension, pos);
+            }
+            if (scanned) break;
         }
     }
 
@@ -279,37 +312,56 @@ public final class AtpServer implements AutoCloseable {
                 &&Math.abs((long)cell.z()-pos.getZ())<=settings.scanRadius()
                 &&Math.abs((long)cell.y()-pos.getY())<=settings.verticalScanRadius();
     }
-    private void processChange(Change change,DirtyChange dirty){
+    /** Publish one road snapshot for a tick's budget, including priority work triggered by TP. */
+    private void processChanges(List<Map.Entry<Change, DirtyChange>> batch) {
+        if (batch.isEmpty()) return;
+        var accepted = new LinkedHashMap<String, Road>();
+        var examined = new HashSet<String>();
+        for (var entry : batch) {
+            changes.remove(entry.getKey());
+            processChange(entry.getKey(), entry.getValue(), accepted, examined);
+        }
+        if (!examined.isEmpty()) applyObservations(List.copyOf(accepted.values()), examined);
+    }
+
+    private void processChange(Change change, DirtyChange dirty, Map<String, Road> accepted, Set<String> examined) {
         ServerWorld world=world(change.dimension());
         if(world==null)return;
         if(!world.isChunkLoaded(change.pos())){
             // A witnessed server edit cannot leave old, unverified connections usable after unload.
             // Mere client observations/chunk-load hints never authorize this invalidation.
-            if(dirty.authoritativeEdit)invalidateUnverifiedRoads(change);
+            if (dirty.authoritativeEdit) {
+                var ids = affectedAutomaticIds(change, detectorSettings(config));
+                examined.addAll(ids);
+                ids.forEach(accepted::remove);
+            }
             portals.changed(world,change.pos());return;
         }
         var settings=detectorSettings(config);var source=new MinecraftBlockSource(world);
         // Recheck just the known IDs for deletions. Discovery can then skip empty blocks
         // instead of generating thousands of nonexistent road IDs on every change.
-        List<Road> existing=snapshot().roads().stream().filter(r->!r.protectedEntry()&&r.dimension().equals(change.dimension()))
-                .filter(r->RoadDetector.candidateAnchor(change.dimension(),r.id()).map(c->withinScan(c,change.pos(),settings)).orElse(false)).toList();
+        List<Road> existing = automaticInScan(change, settings);
         var checked=RoadDetector.validateExistingCandidates(source,change.dimension(),existing,settings);
-        Map<String,Road> accepted=new LinkedHashMap<>();
-        checked.accepted().forEach(r->accepted.put(r.id(),r));
+        examined.addAll(checked.rejectedIds());
+        checked.rejectedIds().forEach(accepted::remove);
+        if (dirty.authoritativeEdit) {
+            examined.addAll(checked.unknownIds());
+            checked.unknownIds().forEach(accepted::remove);
+        }
+        List<Road> observations;
         if(dirty.hasProposal){
-            var uploaded=RoadDetector.validateCandidates(source,change.dimension(),List.copyOf(dirty.proposals.values()),settings);
-            acceptedRoadProposals+=uploaded.size();
-            for(Road road:uploaded)accepted.put(road.id(),road);
+            observations = RoadDetector.validateCandidates(source, change.dimension(), List.copyOf(dirty.proposals.values()), settings);
+            acceptedRoadProposals += observations.size();
             scheduleCompletenessScan(world,change.pos());
         }else{
             var p=change.pos();
             var center=new RoadDetector.Cell(p.getX(),p.getY(),p.getZ());
-            for(Road road:RoadDetector.discover(source,change.dimension(),center,settings))accepted.put(road.id(),road);
+            observations = RoadDetector.discover(source,change.dimension(),center,settings);
         }
-        Set<String> examined=new HashSet<>(checked.rejectedIds());
-        examined.addAll(accepted.keySet());
-        if(dirty.authoritativeEdit)examined.addAll(checked.unknownIds());
-        if(!examined.isEmpty())applyObservations(List.copyOf(accepted.values()),examined);
+        for (List<Road> results : List.of(checked.accepted(), observations)) for (Road road : results) {
+            accepted.put(road.id(), road);
+            examined.add(road.id());
+        }
         portals.changed(world,change.pos());
     }
     private void scheduleCompletenessScan(ServerWorld world,BlockPos changed){
@@ -321,17 +373,18 @@ public final class AtpServer implements AutoCloseable {
             var chunk=world.getChunk(x,z);String key=dimension+":"+chunk.getPos().toLong();
             if(clock-completenessAudits.getOrDefault(key,-200L)<200)continue;
             completenessAudits.put(key,clock);chunkLoaded(world,chunk);
-            var job=chunkJobs.get(key);if(job!=null)job.priority=true;
+            if (chunkJobs.containsKey(key)) priorityChunks.add(key);
         }
     }
     private void applyObservations(List<Road> observed,Set<String> examined){
         Snapshot current=snapshot();
-        long retained=current.roads().stream().filter(r->r.protectedEntry()||!examined.contains(r.id())).count();
+        RoadSpatialIndex known = RoadSpatialIndex.of(current);
+        long retained = known.size() - examined.stream().map(known::byId)
+                .filter(road -> road != null && !road.protectedEntry()).count();
         int room=(int)Math.max(0,config.maxGraphEntries-retained-current.cities().size()-current.stations().size()-current.portals().size());
-        Set<String> known=new HashSet<>();current.roads().forEach(r->known.add(r.id()));
         List<Road> accepted=new ArrayList<>();
-        for(Road road:observed)if(known.contains(road.id())&&accepted.size()<room)accepted.add(road);
-        for(Road road:observed)if(!known.contains(road.id())&&accepted.size()<room)accepted.add(road);
+        for(Road road:observed)if(known.byId(road.id()) != null && accepted.size()<room)accepted.add(road);
+        for(Road road:observed)if(known.byId(road.id()) == null && accepted.size()<room)accepted.add(road);
         try {
             editor.applyAutomatic(accepted,examined);
         } catch (SyncCapacity.Exceeded limit) {
@@ -347,14 +400,12 @@ public final class AtpServer implements AutoCloseable {
     }
 
     public void tick() {
+        long started = System.nanoTime();
         clock++;
         discoverLoadedRoads();
-        int work = config.maxPendingChangesPerTick;
-        while (work-- > 0 && !changes.isEmpty()) {
-            var ready=changes.entrySet().stream().filter(e->e.getValue().hasProposal||clock-e.getValue().queuedAt>=3).findFirst().orElse(null);
-            if(ready==null)break;
-            changes.remove(ready.getKey());processChange(ready.getKey(),ready.getValue());
-        }
+        if (!changes.isEmpty()) processChanges(changes.entrySet().stream()
+                .filter(e -> e.getValue().hasProposal || clock - e.getValue().queuedAt >= 3)
+                .limit(config.maxPendingChangesPerTick).map(Map.Entry::copyOf).toList());
         portals.tick();
         pending.entrySet().removeIf(entry -> {
             if (entry.getValue().deadline() >= clock) return false;
@@ -377,6 +428,7 @@ public final class AtpServer implements AutoCloseable {
         }
         finishEncodings();
         pumpTransfers();
+        tickNanos[(int) (clock % tickNanos.length)] = System.nanoTime() - started;
     }
     public void sync(ServerPlayerEntity player) {
         delivered.remove(player.getUuid());outgoing.remove(player.getUuid());encoding.remove(player.getUuid());failedSync.remove(player.getUuid());
@@ -402,6 +454,7 @@ public final class AtpServer implements AutoCloseable {
             var player=server.getPlayerManager().getPlayer(entry.getKey());if(player==null)continue;
             try{
                 byte[] bytes=result.bytes().join();
+                failedSync.remove(entry.getKey());
                 outgoing.put(entry.getKey(),new Transfer(++nextTransfer,bytes,result.stamp(),result.graph()));
             }catch(CompletionException failure){
                 failedSync.put(entry.getKey(),result.stamp());
@@ -424,8 +477,19 @@ public final class AtpServer implements AutoCloseable {
                 buf.writeByteArray(Arrays.copyOfRange(transfer.data,transfer.offset,end));
                 ServerPlayNetworking.send(player,Protocol.SNAPSHOT,buf); transfer.offset=end;
             }
-            if (transfer.offset == transfer.data.length) { iterator.remove(); delivered.put(player.getUuid(),new Delivered(transfer.graph,transfer.stamp.configEpoch())); }
+            if (transfer.offset == transfer.data.length) {
+                iterator.remove();
+                delivered.put(player.getUuid(), new Delivered(transfer.graph, transfer.stamp.configEpoch(), transfer.id, false));
+            }
         }
+    }
+
+    /** For operator diagnostics only. Client acknowledgements never authorize a teleport or graph update. */
+    public void acknowledge(ServerPlayerEntity player, long transfer, long revision) {
+        requireThread();
+        Delivered sent = delivered.get(player.getUuid());
+        if (sent == null || sent.acknowledged() || sent.transfer() != transfer || sent.graph().revision() != revision) return;
+        delivered.put(player.getUuid(), new Delivered(sent.graph(), sent.epoch(), transfer, true));
     }
 
     /** Refresh only geometry relevant to this request; unrelated work keeps its normal tick budget. */
@@ -433,18 +497,21 @@ public final class AtpServer implements AutoCloseable {
         requireThread();
         int remaining=config.maxTeleportUpdates;
         while(true){
+            var pendingEntrances = portals.pendingEntrances();
+            var pendingLinks = portals.pendingLinkIds();
+            if (changes.isEmpty() && pendingEntrances.isEmpty() && pendingLinks.isEmpty()) return true;
             double radius=Math.max(detectorSettings(config).scanRadius()+config.roadConnectionDistance,
                     Math.max(config.portalConnectionDistance,config.roadAccessDistance))+2;
             var influence=new GraphInfluence(engine(),source,target,strict,radius);
-            var relevant=changes.entrySet().stream().filter(e->influence.contains(blockPoint(e.getKey()))).toList();
-            var entrances=portals.pendingEntrances().stream().filter(influence::contains).toList();
-            var links=portals.pendingLinkIds().stream().filter(influence::containsPortal).toList();
+            var relevant = changes.entrySet().stream().filter(e -> influence.contains(blockPoint(e.getKey())))
+                    .limit(remaining + 1L).map(Map.Entry::copyOf).toList();
+            var entrances=pendingEntrances.stream().filter(influence::contains).toList();
+            var links=pendingLinks.stream().filter(influence::containsPortal).toList();
             if(relevant.isEmpty()&&entrances.isEmpty()&&links.isEmpty())return true;
             if(remaining<=0)return false;
-            for(var entry:relevant){
-                if(remaining--<=0)return false;
-                changes.remove(entry.getKey());processChange(entry.getKey(),entry.getValue());
-            }
+            processChanges(relevant.subList(0, Math.min(remaining, relevant.size())));
+            remaining -= relevant.size();
+            if (remaining < 0) return false;
             for(Point entrance:entrances){if(remaining--<=0)return false;if(!portals.checkEntrance(entrance))return false;}
             for(String link:links){if(remaining--<=0)return false;portals.checkLink(link);}
         }
@@ -457,6 +524,10 @@ public final class AtpServer implements AutoCloseable {
     }
     public void request(ServerCommandSource source,Collection<? extends Entity> targets,Point target,float yaw,float pitch,
                         Consumer<ServerPlayerEntity> afterTeleport)throws CommandSyntaxException {
+        request(source, targets, target, yaw, pitch, afterTeleport, null);
+    }
+    void request(ServerCommandSource source, Collection<? extends Entity> targets, Point target, float yaw, float pitch,
+                 Consumer<ServerPlayerEntity> afterTeleport, JourneyPlanner.Preview preview) throws CommandSyntaxException {
         ServerPlayerEntity player = source.getPlayerOrThrow();
         if (targets.size()!=1 || targets.iterator().next()!=player) throw error(AtpCode.DENIED, "普通玩家只能传送自己。");
         if (!store.healthy()) throw error(AtpCode.STORAGE_ERROR, "ATP 数据保存失败，暂时无法传送，请联系管理员。");
@@ -470,7 +541,10 @@ public final class AtpServer implements AutoCloseable {
         boolean strict=config.mode.equals("strict");
         if(!flushRelevantChanges(start,target,strict))throw error(AtpCode.ROUTE_BUSY, "当前路线的修改正在处理，请稍后重试。");
         Point expected = engine().resolve(start,target,strict).orElseThrow(() -> error(routeFailure(start,target,strict)));
+        if (preview != null && distanceSquared(expected, preview.resolved()) > 1e-6)
+            throw error(AtpCode.STALE_GRAPH, "预计落点已变化，请重新预览。");
         Pending request = new Pending(++nextRequest,snapshot().revision(),configEpoch,clock+config.clientResponseTimeoutTicks,target,expected,
+                preview == null ? null : preview.landing(),
                 net.minecraft.util.math.MathHelper.wrapDegrees(yaw),net.minecraft.util.math.MathHelper.wrapDegrees(pitch),afterTeleport);
         pending.put(player.getUuid(),request);
         var buf = PacketByteBufs.create(); buf.writeLong(request.id());buf.writeLong(request.revision());
@@ -479,7 +553,7 @@ public final class AtpServer implements AutoCloseable {
         message(player,"正在核对路网并计算传送位置……");
     }
 
-    private AtpCode routeFailure(Point source, Point target, boolean strict) {
+    AtpCode routeFailure(Point source, Point target, boolean strict) {
         if (!engine().hasAccess(source, strict))
             return strict ? AtpCode.STATION_REQUIRED : AtpCode.OUTSIDE_NETWORK;
         if (strict && !engine().hasAccess(target, false)) return AtpCode.TARGET_OUTSIDE_NETWORK;
@@ -514,8 +588,11 @@ public final class AtpServer implements AutoCloseable {
         }
         ServerWorld destination=world(verified.dimension());
         if(destination==null){failure(player, AtpCode.INVALID_DIMENSION, "目标维度不可用，传送取消。");return;}
-        Point landing = config.safeLanding?safeLanding(player,verified,source,config.mode.equals("strict")):verified;
+        Point landing = landing(player, destination, verified, source);
         if (landing==null) {failure(player, AtpCode.NO_SAFE_LANDING, "最近的可达位置没有安全落脚点，传送取消。");return;}
+        if (request.previewLanding() != null && distanceSquared(landing, request.previewLanding()) > 1e-6) {
+            failure(player, AtpCode.STALE_GRAPH, "安全落点已变化，请重新预览。");return;
+        }
         if(!net.minecraft.world.World.isValid(BlockPos.ofFloored(landing.x(),landing.y(),landing.z()))){failure(player, AtpCode.INVALID_POINT, "图中的目标坐标超出世界允许范围。");return;}
         // Use vanilla command teleport preparation (wake up, chunk ticket and head rotation).
         // Graph-selected coordinates are absolute, even when the original command was relative.
@@ -530,32 +607,9 @@ public final class AtpServer implements AutoCloseable {
         player.fallDistance=0;
         message(player,String.format(Locale.ROOT,"已传送至可达位置 %.2f %.2f %.2f",landing.x(),landing.y(),landing.z()));
     }
-    private Point safeLanding(ServerPlayerEntity player,Point target,Point source,boolean strict) {
-        ServerWorld world=world(target.dimension()); if(world==null)return null;
-        // Load only the chosen destination chunk, never during road detection.
-        world.getChunk(BlockPos.ofFloored(target.x(),target.y(),target.z()));
-        for(int step=0;step<=config.safeLandingVerticalRange*2;step++) {
-            int offset=step==0?0:((step+1)/2)*(step%2==1?1:-1);
-            double y=step==0?target.y():Math.floor(target.y())+offset;
-            Point p=new Point(target.dimension(),target.x(),y,target.z());
-            // The station was already verified from the current source. Strict access may
-            // extend beyond the default road radius; only permit a small vertical adjustment.
-            if(strict) {
-                if(Math.abs(y-target.y())>Math.min(1.5,config.safeLandingVerticalRange))continue;
-            } else {
-                Point reachable=engine().resolve(source,p,false).orElse(null);
-                if(reachable==null || distanceSquared(reachable,p)>1.01)continue;
-            }
-            BlockPos feet=BlockPos.ofFloored(p.x(),p.y(),p.z());
-            if(!world.getWorldBorder().contains(feet)||world.isOutOfHeightLimit(feet)||world.isOutOfHeightLimit(feet.up()))continue;
-            if(!world.getBlockState(feet).getFluidState().isEmpty()||!world.getBlockState(feet.up()).getFluidState().isEmpty())continue;
-            var floor=world.getBlockState(feet.down());
-            if(floor.getCollisionShape(world,feet.down()).isEmpty()||floor.isOf(Blocks.MAGMA_BLOCK)||floor.isOf(Blocks.CAMPFIRE)
-                    ||floor.isOf(Blocks.SOUL_CAMPFIRE)||floor.isOf(Blocks.CACTUS)||world.getBlockState(feet).isOf(Blocks.FIRE))continue;
-            double half=player.getWidth()/2.0;
-            if(world.isSpaceEmpty(player,new Box(p.x()-half,y,p.z()-half,p.x()+half,y+player.getHeight(),p.z()+half)))return p;
-        }
-        return null;
+    Point landing(ServerPlayerEntity player, ServerWorld destination, Point verified, Point source) {
+        return config.safeLanding ? LandingSearch.find(player, destination, verified, source,
+                config.mode.equals("strict"), config.safeLandingVerticalRange, engine()) : verified;
     }
     public static double distanceSquared(Point a,Point b) {
         if(a==null||b==null||!a.dimension().equals(b.dimension()))return Double.POSITIVE_INFINITY;
@@ -564,10 +618,67 @@ public final class AtpServer implements AutoCloseable {
     public static Point findPortal(ServerWorld world,BlockPos center){return PortalTracker.findPortal(world,center);}
     public void recordPortalTravel(Point entrance,Point landing,Point exit){portals.recordTravel(entrance,landing,exit);}
     public long persistedRevision(){return store.persistedRevision();}
+    long clock() { return clock; }
+    DetectorSettings detection() { return detectorSettings(config); }
+
+    CompletableFuture<AsyncGraphStore.Maintenance> maintainDatabase(boolean backup) {
+        requireThread();
+        return store.maintain(snapshot(), detection(), backup);
+    }
+
+    /** Revalidate loaded blocks without dropping remote roads, pending edits, or protected entries. */
+    int rebuild() {
+        requireThread();
+        engine = null;
+        chunkJobs.clear();
+        priorityChunks.clear();
+        completenessAudits.clear();
+        for (var chunk : List.copyOf(loadedChunks.values()))
+            if (chunk.getWorld() instanceof ServerWorld world) chunkLoaded(world, chunk);
+        portals.scheduleLinkChecks();
+        engine();
+        return chunkJobs.size();
+    }
+
+    String performance() {
+        var samples = Arrays.stream(tickNanos).filter(n -> n > 0).summaryStatistics();
+        return String.format(Locale.ROOT, "ATP 后台任务 · 最近 %d tick 平均 %.2f ms，峰值 %.2f ms\n"
+                        + "图索引更新 %d 次，最近 %.2f ms，处理 %d 段\n"
+                        + "待检测 %d 处，区块 %d/%d，待复核门 %d，传送中 %d 人\n"
+                        + "路网容量 %d/%d，内存 v%d，数据库 v%d（%s）",
+                samples.getCount(), samples.getAverage() / 1e6, Math.max(0, samples.getMax()) / 1e6,
+                rebuildCount, lastBuildNanos / 1e6, engine == null ? 0 : engine.initializedRoadCount(),
+                changes.size(), chunkJobs.size(), loadedChunks.size(),
+                portals.pendingEntrances().size() + portals.pendingLinkIds().size(), pending.size(),
+                entryCount(snapshot()), config.maxGraphEntries, snapshot().revision(), persistedRevision(),
+                store.healthy() ? "正常" : "写入异常");
+    }
+
+    String syncStatus(ServerPlayerEntity player) {
+        if (player == null) {
+            return "路网 v" + snapshot().revision() + "，编码中 " + encoding.size() + "，传输中 " + outgoing.size()
+                    + "，已发送 " + delivered.size() + "，收到回执 " + delivered.values().stream().filter(Delivered::acknowledged).count()
+                    + "，失败 " + failedSync.size()
+                    + "，已核准道路提案 " + acceptedRoadProposals;
+        }
+        UUID id = player.getUuid();
+        Transfer transfer = outgoing.get(id);
+        Delivered previous = delivered.get(id);
+        String state = !supportsSync(player) ? "未安装兼容客户端" :
+                encoding.containsKey(id) ? "编码中" :
+                transfer != null ? "传输中 " + transfer.offset + "/" + transfer.data.length + " 字节" :
+                failedSync.containsKey(id) ? "编码失败" :
+                previous != null && previous.graph().revision() == snapshot().revision()
+                        && previous.epoch() == configEpoch ? "已发送最新数据" : "等待下发";
+        return player.getName().getString() + " · " + state + "，服务端 v" + snapshot().revision()
+                + "，上次发完 " + (previous == null ? "无" : "v" + previous.graph().revision()
+                + (previous.acknowledged() ? "（客户端已确认应用）" : "（尚无应用回执）"));
+    }
     public long acceptedRoadProposals(){return acceptedRoadProposals;}
     public void disconnected(ServerPlayerEntity player){
         UUID id=player.getUuid();pending.remove(id);outgoing.remove(id);delivered.remove(id);encoding.remove(id);failedSync.remove(id);
         proposalBudgets.remove(id);lastRequest.remove(id);AtpCommands.disconnected(id);
+        journeys.disconnected(id);
     }
     static CommandSyntaxException error(AtpCode code) { return error(code, null); }
     static CommandSyntaxException error(AtpCode code, String detail) {

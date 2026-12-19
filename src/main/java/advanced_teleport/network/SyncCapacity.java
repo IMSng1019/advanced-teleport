@@ -3,6 +3,7 @@ package advanced_teleport.network;
 import advanced_teleport.config.AtpConfig;
 import advanced_teleport.api.AtpCode;
 import advanced_teleport.graph.GraphData.*;
+import advanced_teleport.graph.RoadSpatialIndex;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -17,6 +18,9 @@ public final class SyncCapacity {
     private final int expandedLimit;
     // Immutable records are reused between snapshots. Don't retain removed geometry.
     private final Map<Object,Integer> sizes = new WeakHashMap<>();
+    private RoadSpatialIndex lastRoads;
+    private int[] roadSizes;
+    private long roadBytes;
 
     public SyncCapacity() { this(SyncCodec.MAX_EXPANDED_BYTES); }
     SyncCapacity(int expandedLimit) { this.expandedLimit = expandedLimit; }
@@ -29,13 +33,13 @@ public final class SyncCapacity {
         long bytes=SyncCodec.jsonBytes(new SyncCodec.Envelope(world,config,empty,null)).length;
         for (List<?> entries:lists) {
             bytes+=Math.max(0,entries.size()-1);
+            if (entries instanceof RoadSpatialIndex roads) {
+                bytes += roadSize(roads);
+                if (bytes > expandedLimit) throw new Exceeded("ATP full snapshot exceeds expanded size limit");
+                continue;
+            }
             for (Object entry:entries) {
-                bytes+=sizes.computeIfAbsent(entry, value->{
-                    // Reject unbounded single-entry input before allocating its complete JSON.
-                    int vertices=value instanceof Road r?r.points().size():value instanceof City c?c.vertices().size():0;
-                    if ((long)vertices*32>expandedLimit) throw new Exceeded("ATP geometry exceeds snapshot capacity");
-                    return SyncCodec.jsonBytes(value).length;
-                });
+                bytes += sizes.computeIfAbsent(entry, this::entrySize);
                 if (bytes>expandedLimit) throw new Exceeded("ATP full snapshot exceeds expanded size limit");
             }
         }
@@ -44,5 +48,34 @@ public final class SyncCapacity {
             try { SyncCodec.encode(world,config,null,graph); }
             catch (IllegalArgumentException tooLarge) { throw new Exceeded(tooLarge.getMessage()); }
         }
+    }
+
+    // Reuse byte counts by identity. Hashing every polyline and vertex for a single edit
+    // used to cost more than serializing the changed entries themselves.
+    private long roadSize(RoadSpatialIndex roads) {
+        if (lastRoads == roads) return roadBytes;
+        int[] lengths = new int[roads.size()];
+        long total = 0;
+        for (int i = 0; i < roads.size(); i++) {
+            Road road = roads.get(i);
+            if (lastRoads != null && i < lastRoads.size() && road == lastRoads.get(i)) {
+                lengths[i] = roadSizes[i];
+            } else {
+                Integer old = lastRoads == null ? null : lastRoads.position(road.id());
+                lengths[i] = old != null && road == lastRoads.get(old) ? roadSizes[old] : entrySize(road);
+            }
+            total += lengths[i];
+            if (total > expandedLimit) throw new Exceeded("ATP full snapshot exceeds expanded size limit");
+        }
+        lastRoads = roads;
+        roadSizes = lengths;
+        roadBytes = total;
+        return total;
+    }
+
+    private int entrySize(Object entry) {
+        int vertices = entry instanceof Road r ? r.points().size() : entry instanceof City c ? c.vertices().size() : 0;
+        if ((long) vertices * 32 > expandedLimit) throw new Exceeded("ATP geometry exceeds snapshot capacity");
+        return SyncCodec.jsonBytes(entry).length;
     }
 }

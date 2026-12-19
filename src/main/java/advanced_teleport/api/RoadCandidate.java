@@ -2,6 +2,7 @@ package advanced_teleport.api;
 
 import advanced_teleport.graph.Geometry;
 import advanced_teleport.graph.GraphData.*;
+import advanced_teleport.graph.RoadSpatialIndex;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -18,7 +19,8 @@ public record RoadCandidate(String roadId, Point position, double distance, Road
         if (!Double.isFinite(radius) || radius < 0)
             throw AtpCode.INVALID_ARGUMENT.invalid("Radius must be finite and nonnegative");
         var matches = new ArrayList<RoadCandidate>();
-        for (Road road : graph.roads()) {
+        for (Road road : RoadSpatialIndex.of(graph).inBox(point.dimension(), point.x() - radius,
+                point.z() - radius, point.x() + radius, point.z() + radius)) {
             if ((kind != null && kind != road.kind()) || !road.dimension().equals(point.dimension())) continue;
             Point projected = Geometry.closestOnRoad(point, road);
             double distance = Math.sqrt(Geometry.distanceSquared(point, projected));
@@ -31,8 +33,8 @@ public record RoadCandidate(String roadId, Point position, double distance, Road
     static Station project(Snapshot graph, String id, String roadId, Point marker, Point claimed) {
         if (graph == null) throw AtpCode.INVALID_ARGUMENT.missing("graph");
         if (marker == null || claimed == null) throw AtpCode.INVALID_POINT.missing("marker or claimed projection");
-        for (Road road : graph.roads()) {
-            if (!road.id().equals(roadId)) continue;
+        Road road = RoadSpatialIndex.of(graph).byId(roadId);
+        if (road != null) {
             Point projected = Geometry.closestOnRoad(marker, road);
             if (Geometry.distanceSquared(projected, claimed) > 1e-12)
                 throw AtpCode.INVALID_STATION.invalid("Selected road projection differs from the current graph");

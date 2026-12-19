@@ -8,6 +8,8 @@ import advanced_teleport.detection.MinecraftBlockSource;
 import advanced_teleport.detection.RoadDetector;
 import advanced_teleport.graph.GraphData.*;
 import advanced_teleport.graph.GraphEngine;
+import advanced_teleport.graph.RoadSpatialIndex;
+import advanced_teleport.visual.NetworkOverlay;
 import advanced_teleport.modid.Advanced_teleport;
 import advanced_teleport.network.Protocol;
 import advanced_teleport.network.SnapshotAssembly;
@@ -43,6 +45,7 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     private final Set<Change> changes=new LinkedHashSet<>();
     private final Map<ChunkKey,ChunkSeed> chunkSeeds=new LinkedHashMap<>();
     private final ArrayDeque<Protocol.RoadProposal> proposals=new ArrayDeque<>();
+    private final NetworkOverlay overlay = new NetworkOverlay();
     private final ExecutorService worker=Executors.newSingleThreadExecutor(task->{
         Thread thread=new Thread(task,"ATP client graph/cache");thread.setDaemon(true);return thread;
     });
@@ -61,11 +64,12 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     private long workingSession=-1;
     private String workingWorld;
     private Snapshot workingSnapshot;
+    private GraphEngine workingEngine;
     private GraphStore cache;
 
     private record Change(String dimension,BlockPos pos) {}
     private record ChunkKey(ClientWorld world,long position) {}
-    private record SnapshotJob(long session,byte[] bytes,String endpoint) {}
+    private record SnapshotJob(long session,long transfer,byte[] bytes,String endpoint) {}
     private static final class ChunkSeed {
         final ClientWorld world;final ChunkPos position;
         final Set<BlockPos> oldRoadSeeds=new LinkedHashSet<>();
@@ -74,6 +78,7 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     }
 
     @Override public void onInitializeClient() {
+        overlay.register();
         ClientPlayConnectionEvents.INIT.register((handler,client)->reset());
         ClientPlayConnectionEvents.DISCONNECT.register((handler,client)->reset());
         AdvancedTeleportClientApi.initialize(() -> snapshot);
@@ -88,7 +93,8 @@ public final class Advanced_teleportClient implements ClientModInitializer {
                         if(complete==null)return;
                         if(queuedJobs.get()>=MAX_SYNC_JOBS||queuedBytes.get()+complete.length>64L*1024*1024){invalidateSync();return;}
                         String endpoint=client.getCurrentServerEntry()==null?"singleplayer":client.getCurrentServerEntry().address;
-                        queuedJobs.incrementAndGet();queuedBytes.addAndGet(complete.length);jobs.add(new SnapshotJob(session,complete,endpoint));startWorker(client);
+                        queuedJobs.incrementAndGet();queuedBytes.addAndGet(complete.length);
+                        jobs.add(new SnapshotJob(session,transfer,complete,endpoint));startWorker(client);
                     } catch(RuntimeException invalid){Advanced_teleport.LOGGER.warn("Rejected ATP snapshot",invalid);invalidateSync();}
                 });
             } catch(RuntimeException invalid){Advanced_teleport.LOGGER.warn("Rejected ATP snapshot packet",invalid);client.execute(this::invalidateSync);}
@@ -107,11 +113,13 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     }
 
     private void reset() {
+        overlay.clear();
         session++;config=null;snapshot=null;engine=null;assembly=new SnapshotAssembly();
         changes.clear();chunkSeeds.clear();proposals.clear();clearJobs();needsResync.set(false);
         if(!worker.isShutdown())worker.execute(this::closeCache);
     }
     private void invalidateSync() {
+        overlay.clear();
         session++;config=null;snapshot=null;engine=null;assembly=new SnapshotAssembly();
         clearJobs();needsResync.set(true);
     }
@@ -128,7 +136,7 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     }
     private void closeCache() {
         if(cache!=null)try{cache.close();}catch(Exception failure){Advanced_teleport.LOGGER.warn("Could not close ATP cache",failure);}
-        cache=null;workingSession=-1;workingWorld=null;workingSnapshot=null;
+        cache=null;workingSession=-1;workingWorld=null;workingSnapshot=null;workingEngine=null;
     }
     private void processSnapshot(MinecraftClient client,SnapshotJob job) {
         if(job.session()!=session)return;
@@ -141,12 +149,20 @@ public final class Advanced_teleportClient implements ClientModInitializer {
                 catch(Exception failure){Advanced_teleport.LOGGER.warn("Could not read ATP cache; waiting for full server graph",failure);if(cache!=null)try{cache.close();}catch(Exception ignored){}cache=null;workingSnapshot=null;}
             }
             Snapshot graph=envelope.apply(workingSnapshot);
-            GraphEngine derived=new GraphEngine(graph,envelope.config().graphSettings());
+            var settings=envelope.config().graphSettings();
+            GraphEngine derived=workingEngine==null ? new GraphEngine(graph,settings) : workingEngine.updated(graph,settings);
+            workingEngine=derived;
             workingSnapshot=graph;
             client.execute(()->{
                 if(job.session()!=session)return;
                 // Cached state alone never enables teleportation: this follows a fresh verified envelope.
                 snapshot=graph;config=envelope.config();engine=derived;
+                if (client.getNetworkHandler() != null && ClientPlayNetworking.canSend(Protocol.SYNC_APPLIED)) {
+                    var reply = PacketByteBufs.create();
+                    reply.writeLong(job.transfer());
+                    reply.writeLong(graph.revision());
+                    ClientPlayNetworking.send(Protocol.SYNC_APPLIED, reply);
+                }
             });
             if(job.session()==session&&cache!=null)try{cache.save(graph);}
             catch(Exception failure){Advanced_teleport.LOGGER.warn("Could not save ATP cache",failure);}
@@ -168,12 +184,17 @@ public final class Advanced_teleportClient implements ClientModInitializer {
     private void markChunk(ClientWorld world,ChunkPos position){chunkSeeds.put(new ChunkKey(world,position.toLong()),new ChunkSeed(world,position));}
     private void changed(World world,BlockPos pos) {
         if(!(world instanceof ClientWorld clientWorld))return;
-        if(changes.size()<MAX_CHANGES)changes.add(new Change(world.getRegistryKey().getValue().toString(),pos.toImmutable()));
+        String dimension = world.getRegistryKey().getValue().toString();
+        overlay.changed(dimension, pos, clock);
+        if(changes.size()<MAX_CHANGES)changes.add(new Change(dimension,pos.toImmutable()));
         else markChunk(clientWorld,new ChunkPos(pos)); // Coalesced recovery, including deleted roads; never silently drop.
     }
     private DetectorSettings settings(){return new DetectorSettings(config.railStraightGap,config.railCornerMinGap,config.railCornerMaxGap,config.iceMinWidth,config.iceMaxWidth);}
     private void tick(MinecraftClient client) {
         clock++;
+        overlay.tick(client, snapshot, engine, config, clock, dimension -> java.util.stream.Stream.concat(
+                changes.stream().filter(c -> c.dimension().equals(dimension)).map(Change::pos),
+                proposals.stream().filter(p -> p.dimension().equals(dimension)).map(Protocol.RoadProposal::anchor)));
         if(needsResync.get()&&clock-lastResync>=20&&client.getNetworkHandler()!=null&&ClientPlayNetworking.canSend(Protocol.RESYNC)) {
             needsResync.set(false);lastResync=clock;ClientPlayNetworking.send(Protocol.RESYNC,PacketByteBufs.create());
         }
@@ -212,7 +233,10 @@ public final class Advanced_teleportClient implements ClientModInitializer {
             if(!job.initialized) {
                 job.initialized=true;int radius=settings().scanRadius();String dimension=world.getRegistryKey().getValue().toString();
                 // An emptied chunk still needs old nearby segments checked for deletion.
-                for(Road road:snapshot.roads())if(!road.protectedEntry()&&road.dimension().equals(dimension))for(Point point:road.points()) {
+                for(Road road:RoadSpatialIndex.of(snapshot).inBox(dimension,
+                        job.position.getStartX()-radius,job.position.getStartZ()-radius,
+                        job.position.getEndX()+radius+1,job.position.getEndZ()+radius+1))
+                        if(!road.protectedEntry()&&road.dimension().equals(dimension))for(Point point:road.points()) {
                     BlockPos pos=BlockPos.ofFloored(point.x(),point.y()-1,point.z());
                     if(pos.getX()>=job.position.getStartX()-radius&&pos.getX()<=job.position.getEndX()+radius
                             &&pos.getZ()>=job.position.getStartZ()-radius&&pos.getZ()<=job.position.getEndZ()+radius)job.oldRoadSeeds.add(pos);

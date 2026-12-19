@@ -25,6 +25,7 @@ public record GraphDelta(long baseRevision,long revision,Entries<City> cities,En
                 apply(base.stations(),stations,Station::id),apply(base.portals(),portals,PortalLink::id));
     }
     private static <T> Entries<T> changes(List<T> before,List<T> after,Function<T,String> id) {
+        if (before == after) return new Entries<>(List.of(), List.of(), List.of());
         Map<String,T> old=index(before,id),updated=index(after,id);
         List<String> removed=old.keySet().stream().filter(key->!updated.containsKey(key)).toList();
         List<T> upserts=after.stream().filter(value->!value.equals(old.get(id.apply(value)))).toList();
@@ -34,6 +35,7 @@ public record GraphDelta(long baseRevision,long revision,Entries<City> cities,En
         return new Entries<>(upserts,removed,order);
     }
     private static <T> List<T> apply(List<T> before,Entries<T> delta,Function<T,String> id) {
+        if (delta.removed().isEmpty() && delta.upserts().isEmpty() && delta.order().isEmpty()) return before;
         Map<String,T> result=index(before,id);
         var removals=new HashSet<String>();
         for(String key:delta.removed())if(!removals.add(key))throw new IllegalArgumentException("Duplicate delta removal");

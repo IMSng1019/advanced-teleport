@@ -3,6 +3,7 @@
 	"package": "advanced_teleport.modid.client.mixin",
 	"compatibilityLevel": "JAVA_17",
 	"client": [
+		"OverlayKeyMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

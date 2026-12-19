@@ -15,9 +15,11 @@ public final class Protocol {
     public static final Identifier SNAPSHOT = id("snapshot_v2");
     public static final Identifier ROAD_CHANGE = id("road_change_v2");
     public static final Identifier RESYNC = id("resync_v2");
+    public static final Identifier SYNC_APPLIED = id("sync_applied_v1");
     public static final Identifier STATION_PROPOSAL = id("station_proposal_v1");
     public static final Identifier TP_QUERY = id("tp_query_v1");
     public static final Identifier TP_REPLY = id("tp_reply_v1");
+    public static final Identifier OPEN_NETWORK = id("open_network_v1");
     public record Sync(String worldName, AtpConfig config, Snapshot graph) {}
     public record RoadProposal(String dimension,BlockPos anchor,long revision,List<Road> roads) {
         public RoadProposal {

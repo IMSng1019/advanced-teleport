@@ -73,7 +73,7 @@ public final class GraphData {
         public Snapshot {
             if (revision < 0) throw AtpCode.INVALID_ARGUMENT.invalid("Graph revision must be nonnegative");
             cities = checkedEntries(cities, City::id);
-            roads = checkedEntries(roads, Road::id);
+            roads = RoadSpatialIndex.copy(roads);
             stations = checkedEntries(stations, Station::id);
             portals = checkedEntries(portals, PortalLink::id);
         }

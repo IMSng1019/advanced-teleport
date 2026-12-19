@@ -171,6 +171,40 @@ public final class GraphStore implements AutoCloseable {
 
     synchronized String detectorSignature() { return detectorSignature; }
 
+    private static void verifyDatabase(Connection database) throws SQLException {
+        try (Statement sql = database.createStatement()) {
+            try (ResultSet result = sql.executeQuery("PRAGMA integrity_check")) {
+                if (!result.next() || !"ok".equals(result.getString(1)) || result.next())
+                    throw new SQLException("SQLite integrity check failed");
+            }
+            try (ResultSet result = sql.executeQuery("PRAGMA foreign_key_check")) {
+                if (result.next()) throw new SQLException("Broken foreign key in " + result.getString(1));
+            }
+        }
+    }
+
+    synchronized void check() throws SQLException {
+        verifyDatabase(connection);
+    }
+
+    /** Produce a standalone, verified copy, including all committed WAL pages. */
+    synchronized Path backup(Path directory) throws SQLException, IOException {
+        Files.createDirectories(directory);
+        Path temp = Files.createTempFile(directory, "graph-r" + saved.revision() + "-", ".partial");
+        try {
+            try (var statement = connection.prepareStatement("VACUUM INTO ?")) {
+                statement.setString(1, temp.toAbsolutePath().toString());
+                statement.execute();
+            }
+            try (Connection copy = DriverManager.getConnection("jdbc:sqlite:" + temp.toAbsolutePath())) {
+                verifyDatabase(copy);
+            }
+            return Files.move(temp, temp.resolveSibling(temp.getFileName().toString().replace(".partial", ".sqlite")));
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
     synchronized void save(Snapshot snapshot, String signature) throws SQLException {
         Snapshot before=saved==null?load():saved;
         if(before.equals(snapshot) && java.util.Objects.equals(signature, detectorSignature))return;

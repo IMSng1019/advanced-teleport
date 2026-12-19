@@ -14,6 +14,7 @@ public final class GraphInfluence {
     private final Map<Bucket,List<Area>> buckets=new HashMap<>();
     private final List<Area> large=new ArrayList<>();
     private final Set<String> portalIds=new HashSet<>();
+    private final List<java.util.function.Predicate<Point>> roads = new ArrayList<>(2);
 
     public GraphInfluence(GraphEngine graph,Point source,Point target,boolean strict,double radius) {
         add(List.of(source),radius,p->Geometry.distanceSquared(p,source)<=radius*radius);
@@ -23,11 +24,7 @@ public final class GraphInfluence {
     private void include(GraphEngine graph,Point origin,boolean strict,double radius) {
         for(City city:graph.reachableCities(origin,strict))add(city.vertices(),radius,
                 p->Geometry.distanceSquared(p,Geometry.closestInCity(p,city))<=radius*radius);
-        for(Road road:graph.reachableRoads(origin,strict))
-            for(int i=1;i<road.points().size();i++){
-                Point a=road.points().get(i-1),b=road.points().get(i);
-                add(List.of(a,b),radius,p->Geometry.distanceSquared(p,Geometry.closestOnSegment(p,a,b))<=radius*radius);
-            }
+        roads.add(graph.nearReachableRoads(origin, strict, radius));
         for(PortalLink portal:graph.reachablePortals(origin,strict)){
             portalIds.add(portal.id());
             add(List.of(portal.first(),portal.firstExtent()),radius,p->Geometry.distanceSquared(p,Geometry.closestOnRectangle(p,portal.first(),portal.firstExtent()))<=radius*radius);
@@ -41,9 +38,10 @@ public final class GraphInfluence {
         long x0=(long)Math.floor(area.minX/CELL),x1=(long)Math.floor(area.maxX/CELL);
         long z0=(long)Math.floor(area.minZ/CELL),z1=(long)Math.floor(area.maxZ/CELL);
         if(((double)x1-x0+1)*((double)z1-z0+1)>MAX_BUCKETS){large.add(area);return;}
-        for(long x=x0;x<=x1;x++)for(long z=z0;z<=z1;z++)buckets.computeIfAbsent(new Bucket(area.dimension,x,z),k->new ArrayList<>()).add(area);
+        for(int x=0;x<=x1-x0;x++)for(int z=0;z<=z1-z0;z++)buckets.computeIfAbsent(new Bucket(area.dimension,x0+x,z0+z),k->new ArrayList<>()).add(area);
     }
     public boolean contains(Point point) {
+        for (var test : roads) if (test.test(point)) return true;
         var candidates=buckets.getOrDefault(new Bucket(point.dimension(),(long)Math.floor(point.x()/CELL),(long)Math.floor(point.z()/CELL)),List.of());
         return candidates.stream().anyMatch(a->a.contains(point))||large.stream().anyMatch(a->a.contains(point));
     }

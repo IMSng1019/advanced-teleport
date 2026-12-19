@@ -19,6 +19,25 @@ import java.util.List;
 
 public final class RoadDetectionGameTests implements FabricGameTest {
     @GameTest(templateName = EMPTY_STRUCTURE)
+    public void alternatingSideRailsDoNotProvideAContinuousSecondLane(TestContext context) {
+        var world = context.getWorld();
+        var start = context.getAbsolutePos(new BlockPos(3, 2, 1));
+        for (int z = 0; z < 6; z++) {
+            for (int x : new int[]{0, z % 2 == 0 ? 2 : -2}) {
+                BlockPos pos = start.add(x, 0, z);
+                world.setBlockState(pos.down(), Blocks.REDSTONE_BLOCK.getDefaultState(), 3);
+                world.setBlockState(pos, Blocks.POWERED_RAIL.getDefaultState(), 3);
+                context.assertTrue(world.getBlockState(pos).get(PoweredRailBlock.POWERED), "Expected powered fixture");
+            }
+        }
+        context.assertFalse(scan(context, start, DetectorSettings.defaults()).stream()
+                        .anyMatch(road -> road.points().stream().anyMatch(point -> point.x() == start.getX() + .5
+                                && point.z() == start.getZ() + 2.5)),
+                "Alternating side rails must not count as a second lane");
+        context.complete();
+    }
+
+    @GameTest(templateName = EMPTY_STRUCTURE)
     public void glassGuardrailsAndCollisionHeadroom(TestContext context) {
         BlockPos start=context.getAbsolutePos(new BlockPos(2,1,2));
         for(int x=0;x<2;x++) {

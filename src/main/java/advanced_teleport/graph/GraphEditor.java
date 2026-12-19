@@ -53,16 +53,29 @@ public final class GraphEditor {
             if (!examined.contains(observation.id())) {
                 throw AtpCode.INVALID_ROAD.invalid("Road was not examined: " + observation.id());
             }
-            Road road = new Road(observation.id(), observation.dimension(), observation.points(), observation.kind(), false);
+            Road road = observation.protectedEntry()
+                    ? new Road(observation.id(), observation.dimension(), observation.points(), observation.kind(), false)
+                    : observation;
             if (incoming.putIfAbsent(road.id(), road) != null) {
                 throw AtpCode.ID_CONFLICT.invalid("Duplicate automatic road: " + road.id());
             }
         }
-        List<Road> roads = new ArrayList<>();
+        // Most chunk loads simply verify existing rails. Never copy every road for a no-op.
+        var index = RoadSpatialIndex.of(current);
+        boolean changed = false;
+        for (String id : examined) {
+            Road old = index.byId(id);
+            if (old == null ? incoming.containsKey(id) : !old.protectedEntry() && !old.equals(incoming.get(id))) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return false;
+        List<Road> roads = new ArrayList<>(current.roads().size() + incoming.size());
         for (Road old : current.roads()) {
             Road replacement = incoming.remove(old.id());
             if (old.protectedEntry() || !examined.contains(old.id())) roads.add(old);
-            else if (replacement != null) roads.add(replacement);
+            else if (replacement != null) roads.add(old.equals(replacement) ? old : replacement);
         }
         roads.addAll(incoming.values());
         return commit(current.cities(), roads, keepStations(current.stations(), roads), current.portals());
@@ -118,12 +131,10 @@ public final class GraphEditor {
             return new PortalLink(portal.id(), portal.first(), portal.second(), true, portal.firstExtent(), portal.secondExtent());
         });
         // One lookup table per batch. A single registration only needs the referenced polyline.
-        Map<String, Road> index = new LinkedHashMap<>();
-        if (batch.stations().size() > 1) roads.forEach(road -> index.put(road.id(), road));
+        RoadSpatialIndex index = RoadSpatialIndex.copy(roads);
         var stations = merge(current.stations(), batch.stations(), Station::id, station -> {
             dimension(station.position().dimension());
-            Road road = batch.stations().size() > 1 ? index.get(station.roadId())
-                    : roads.stream().filter(r -> r.id().equals(station.roadId())).findFirst().orElse(null);
+            Road road = index.byId(station.roadId());
             if (road == null) throw AtpCode.ROAD_NOT_FOUND.invalid("Unknown station road: " + station.roadId());
             if (!road.dimension().equals(station.position().dimension()))
                 throw AtpCode.INVALID_DIMENSION.invalid("Station and road dimensions differ: " + station.id());
@@ -131,7 +142,7 @@ public final class GraphEditor {
                 throw AtpCode.INVALID_STATION.invalid("Station must lie on its registered road (within 0.1 block): " + station.id());
             return new Station(station.id(), station.roadId(), station.position(), true);
         });
-        return commit(cities, roads, stations, portals);
+        return commit(cities, index, stations, portals);
     }
 
     private static <T> List<T> merge(List<T> previous, List<T> submitted, Function<T, String> id, Function<T, T> protect) {
@@ -208,6 +219,7 @@ public final class GraphEditor {
     }
 
     private static List<Station> keepStations(List<Station> stations, List<Road> roads) {
+        if (stations.stream().allMatch(Station::protectedEntry)) return stations;
         Set<String> roadIds = new HashSet<>();
         roads.forEach(road -> roadIds.add(road.id()));
         return stations.stream().filter(station -> station.protectedEntry() || roadIds.contains(station.roadId())).toList();

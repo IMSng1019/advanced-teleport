@@ -178,6 +178,119 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
         context.complete();
     }
 
+    @GameTest(templateName=EMPTY_STRUCTURE, tickLimit=80, batchId="atp_safe_hazards")
+    public void safeLandingChecksTheWholeBodyAndUsesTheRealSupportSurface(TestContext context) throws Exception {
+        var world = context.getWorld();
+        var server = world.getServer();
+        var service = AtpServer.get(server);
+        var original = service.config();
+        String dim = world.getRegistryKey().getValue().toString();
+        String id = "safe-hazards:" + UUID.randomUUID();
+        Point from = new Point(dim, 7300.5, 200, 7300.5);
+        Point to = new Point(dim, 7320.9, 200, 7300.5);
+        BlockPos floor = BlockPos.ofFloored(to.x(), to.y() - 1, to.z());
+        var blocks = new LinkedHashMap<BlockPos, BlockState>();
+        for (BlockPos pos : BlockPos.iterate(floor, floor.east().up(3))) {
+            blocks.put(pos.toImmutable(), world.getBlockState(pos));
+        }
+        try {
+            var active = service.config();
+            active.mode = "default";
+            active.safeLanding = true;
+            active.safeLandingVerticalRange = 2;
+            active.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));
+            service.reload();
+            AdvancedTeleportApi.registerCity(server, rectangle(id, dim, 7299, 7299, 7324, 7303));
+            for (var pos : blocks.keySet()) world.setBlockState(pos, Blocks.AIR.getDefaultState(), 3);
+            world.setBlockState(floor, Blocks.SOUL_SOIL.getDefaultState(), 3);
+            world.setBlockState(floor.up(), Blocks.SOUL_FIRE.getDefaultState(), 3);
+            context.assertTrue(world.getBlockState(floor.up()).isOf(Blocks.SOUL_FIRE), "Expected soul fire");
+            assertLanding(context, from, to, from, "Soul fire cannot be a safe landing");
+            world.setBlockState(floor.up(), Blocks.AIR.getDefaultState(), 3);
+            world.setBlockState(floor.east(), Blocks.DIRT.getDefaultState(), 3);
+            world.setBlockState(floor.east().up(), Blocks.SWEET_BERRY_BUSH.getDefaultState(), 3);
+            assertLanding(context, from, to, from, "The player overlaps the neighboring berry bush");
+            world.setBlockState(floor.east().up(), Blocks.AIR.getDefaultState(), 3);
+            world.setBlockState(floor.east().up(2), Blocks.POWDER_SNOW.getDefaultState(), 3);
+            assertLanding(context, from, to, from, "Powder snow touches the player's head");
+            world.setBlockState(floor.east().up(2), Blocks.AIR.getDefaultState(), 3);
+            world.setBlockState(floor.east(), Blocks.MAGMA_BLOCK.getDefaultState(), 3);
+            assertLanding(context, from, to, from, "Magma under part of a player's footprint is dangerous");
+            world.setBlockState(floor.east(), Blocks.AIR.getDefaultState(), 3);
+            world.setBlockState(floor, Blocks.STONE_SLAB.getDefaultState(), 3);
+            assertLanding(context, from, to, new Point(dim, to.x(), 199.5, to.z()), "Use the slab's collision top");
+            world.setBlockState(floor, Blocks.STONE_STAIRS.getDefaultState(), 3);
+            assertLanding(context, from, to, to, "Use the upper step when straddling both stair levels");
+            var border = world.getWorldBorder();
+            double oldSize = border.getSize();
+            try {
+                border.setSize((floor.getX() + 1 - border.getCenterX()) * 2);
+                assertLanding(context, from, to, from, "The body crosses the border even when the center is inside");
+            } finally {
+                border.setSize(oldSize);
+            }
+            world.setBlockState(floor, Blocks.AIR.getDefaultState(), 3);
+            assertLanding(context, from, to, from, "A column of air cannot support a player");
+            active.safeLanding = false;
+            active.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));
+            service.reload();
+            assertLanding(context, from, to, to, "Disabled safety preserves the exact target");
+        } finally {
+            blocks.forEach((pos, state) -> world.setBlockState(pos, state, 2));
+            AdvancedTeleportApi.unregister(server, "city", id);
+            original.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));
+            service.reload();
+        }
+        context.complete();
+    }
+
+    private static void assertLanding(TestContext context, Point from, Point target, Point expected, String reason)
+            throws Exception {
+        assertLanding(context, context.getWorld(), from, target, expected, reason);
+    }
+
+    private static void assertLanding(TestContext context, ServerWorld world, Point from, Point target, Point expected,
+                                      String reason) throws Exception {
+        var server = world.getServer();
+        var service = AtpServer.get(server);
+        try (var client = new TestClient(server, world, from)) {
+            service.request(client.source(), List.of(client.player), target);
+            client.answer(client.takeQuery(), copyForClient(service));
+            var actual = AtpServer.point(client.player);
+            context.assertTrue(AtpServer.distanceSquared(actual, expected) < 1e-8, reason + ". Actual " + actual);
+        }
+    }
+
+    @GameTest(templateName=EMPTY_STRUCTURE, tickLimit=80, batchId="atp_safe_nether")
+    public void safeLandingRejectsTheNetherCeilingEvenWithSolidSupport(TestContext context) throws Exception {
+        var server = context.getWorld().getServer();
+        var world = server.getWorld(net.minecraft.world.World.NETHER);
+        var service = AtpServer.get(server);
+        var original = service.config();
+        String dim = world.getRegistryKey().getValue().toString();
+        String city = "safe-nether:" + UUID.randomUUID();
+        Point from = new Point(dim, 860.5, 100, 840.5);
+        Point roof = new Point(dim, 868.5, world.getBottomY() + world.getDimension().logicalHeight(), 840.5);
+        var floor = BlockPos.ofFloored(roof.x(), roof.y() - 1, roof.z());
+        var old = world.getBlockState(floor);
+        try {
+            var active = service.config();
+            active.mode = "default";
+            active.safeLanding = true;
+            active.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));
+            service.reload();
+            AdvancedTeleportApi.registerCity(server, rectangle(city, dim, 859, 839, 870, 842));
+            world.setBlockState(floor, Blocks.BEDROCK.getDefaultState(), 3);
+            assertLanding(context, world, from, roof, from, "Nether ceiling should not be a safe platform");
+        } finally {
+            world.setBlockState(floor, old, 2);
+            AdvancedTeleportApi.unregister(server, "city", city);
+            original.save(Advanced_teleport.DATA_ROOT.resolve("config.json"));
+            service.reload();
+        }
+        context.complete();
+    }
+
     @GameTest(templateName=EMPTY_STRUCTURE,tickLimit=60,batchId="atp_runtime_tp_sleep")
     public void ordinaryTpWakesSleepingPlayerWithoutReturningToOldBed(TestContext context) throws Exception {
         ServerWorld world=context.getWorld();
@@ -596,18 +709,18 @@ public final class RuntimeRegressionGameTests implements FabricGameTest {
         }
     }
 
-    private static City rectangle(String id,String dimension,double minX,double minZ,double maxX,double maxZ) {
+    static City rectangle(String id,String dimension,double minX,double minZ,double maxX,double maxZ) {
         return new City(id,dimension,List.of(new Point(dimension,minX,100,minZ),new Point(dimension,maxX,100,minZ),
                 new Point(dimension,maxX,100,maxZ),new Point(dimension,minX,100,maxZ)),true);
     }
 
-    private static Protocol.Sync copyForClient(AtpServer service) {
+    static Protocol.Sync copyForClient(AtpServer service) {
         return Protocol.decodeSync(Protocol.encodeSync(service.worldName(),service.config(),null,service.snapshot()),null);
     }
 
-    private record Query(long id,long revision,Point source,Point target) {}
+    record Query(long id,long revision,Point source,Point target) {}
 
-    private static final class TestClient implements AutoCloseable {
+    static final class TestClient implements AutoCloseable {
         final ServerPlayerEntity player;
         final ServerPlayNetworkHandler handler;
         final EmbeddedChannel channel;

@@ -2,6 +2,8 @@
 
 ATP 的城市、道路、站点、传送门、批量写入和删除共用 `AtpCode`。游戏内 ATP 自己产生的命令错误带编号和中文提示，例如 `[ATP-3002] 严格模式需要靠近有效站点`。Minecraft 和其他模组产生的命令语法、权限提示仍沿用其原有格式。
 
+预览沿用同一组编号。旧按钮、过期预览、确认时预计落点发生变化会返回 `ATP-2003`，请重新预览。管理员检查与备份数据库共用一个后台任务，任务进行中重复请求会返回 `ATP-2002`。数据库校验或备份失败会返回 `ATP-4003`，详细原因见服务端日志。
+
 ## 接入方法
 
 服务端线程调用 `AdvancedTeleportApi.tryRegisterCity`、`tryRegisterRoad`、`tryRegisterStation`、`tryRegisterPortal`、`tryRegisterBatch`、`tryRebindStation` 或 `tryUnregister`。它们返回 `AtpResult`。按 `code()` 分支，按 `id()` 写日志，`format()` 可直接用于反馈。请勿解析中文文本或枚举序号。

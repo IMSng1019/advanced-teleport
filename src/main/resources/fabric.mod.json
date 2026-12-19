@@ -16,7 +16,14 @@
 		],
 		"client": [
 			"advanced_teleport.modid.client.Advanced_teleportClient"
+		],
+		"modmenu": [
+			"advanced_teleport.visual.AtpModMenu"
 		]
+	},
+	"suggests": {
+		"modmenu": "*",
+		"areas-hint": "*"
 	},
 	"mixins": [
 		"advanced_teleport.mixins.json",

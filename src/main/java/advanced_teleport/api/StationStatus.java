@@ -2,6 +2,7 @@ package advanced_teleport.api;
 
 import advanced_teleport.graph.Geometry;
 import advanced_teleport.graph.GraphData.*;
+import advanced_teleport.graph.RoadSpatialIndex;
 
 /** Geometric availability. A protected station remains recorded while its road is missing. */
 public enum StationStatus {
@@ -16,10 +17,7 @@ public enum StationStatus {
     public static StationStatus find(Snapshot graph, String id) {
         for (Station station : graph.stations()) {
             if (station.id().equals(id)) {
-                for (Road road : graph.roads()) {
-                    if (road.id().equals(station.roadId())) return of(station, road);
-                }
-                return MISSING_ROAD;
+                return of(station, RoadSpatialIndex.of(graph).byId(station.roadId()));
             }
         }
         return UNKNOWN;
